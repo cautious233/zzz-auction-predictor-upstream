@@ -31,7 +31,7 @@ class ScreenCaptureWorker:
 
     def __init__(
         self,
-        on_frame: Callable[[np.ndarray], None],
+        on_frame: Callable[[np.ndarray, float], None],
         monitor_index: int = 1,
         interval_sec: float = 0.85,
     ) -> None:
@@ -92,7 +92,7 @@ class ScreenCaptureWorker:
                         raw = sct.grab(mon)
                         frame = np.array(raw, dtype=np.uint8)[:, :, :3]
                         self.frame_count += 1
-                        self.on_frame(frame)
+                        self.on_frame(frame, t0)
                         self.last_error = None
                     except Exception as exc:
                         self.last_error = str(exc)

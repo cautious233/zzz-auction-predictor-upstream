@@ -190,19 +190,15 @@
 
     /* Clues & Manual Form */
     .clue-list {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-bottom: 12px;
-      min-height: 28px;
+      padding-left: 2.3em;
+      margin: 0 0 12px;
+      line-height: 1.65;
+      font-size: 14px;
+      overflow-wrap: anywhere;
     }
-    .clue-pill {
-      background: #23293a;
-      border: 1px solid #36405a;
-      padding: 4px 9px;
-      border-radius: 99px;
-      font-size: 12px;
-    }
+    .clue-list li::marker { color: var(--muted); }
+    .clue-info { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+    .clue-title { flex-wrap: wrap; gap: 8px; }
     .manual-row {
       display: flex;
       flex-wrap: wrap;
@@ -249,6 +245,10 @@
         <option value="xingui">新贵场</option>
         <option value="dazhong">大众场</option>
       </select>
+      <select id="forecastMode" aria-label="估价模式" onchange="changeForecastMode()">
+        <option value="upstream">标准估价</option>
+        <option value="community">社区终盘估价</option>
+      </select>
       <h1>绝区零 · 拍卖大亨实时预测器</h1>
       <span id="statusText" style="font-size:13px;color:var(--muted);">
         <span id="statusDot" class="status-dot"></span><span id="statusLabel">待机中</span>
@@ -278,7 +278,7 @@
 
         <div class="hero-grid">
           <div class="metric highlight">
-            <div class="metric-label">预测实际总价值（期望）</div>
+            <div class="metric-label" id="totalLabel">预测实际总价值（期望）</div>
             <div id="valExpected" class="metric-val accent">--</div>
             <div id="valMedian" class="metric-sub">中位数: --</div>
           </div>
@@ -317,8 +317,8 @@
       </div>
 
       <div class="card">
-        <div class="card-title">
-          <span>已捕获全局线索（切到「已有线索→表格」自动录入）</span>
+        <div class="card-title clue-title">
+          <span id="clueCount">本局已读线索 · 0 条</span>
           <div style="display:flex;gap:6px;align-items:center;">
             <span style="font-size:12px;color:var(--muted);">最高品质上限:</span>
             <button id="capZ" onclick="setHighestQuality('')" style="padding:3px 8px;font-size:12px;">不限(含Z)</button>
@@ -326,15 +326,16 @@
             <button id="capA" onclick="setHighestQuality('A')" style="padding:3px 8px;font-size:12px;">仅A(剪枝S/Z)</button>
           </div>
         </div>
-        <div id="clueList" class="clue-list">
-          <span style="color:var(--muted);font-size:12px;">暂未捕获到全局统计线索</span>
-        </div>
+        <ol id="clueList" class="clue-list" aria-label="本局已读线索"></ol>
+        <p id="clueEmpty" class="clue-info">暂未读到线索。打开游戏里的「已有线索」可以补录。</p>
+        <p id="clueReference" class="clue-info" hidden></p>
 
         <div style="border-top:1px solid var(--border);padding-top:10px;">
           <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">手动补充 / 修正线索：</div>
           <div class="manual-row">
             <select id="mKind" onchange="onKindChange()">
               <option value="quality">按品质 (C/B/A/S/Z)</option>
+              <option value="all_outlines">已显示全部轮廓</option>
               <option value="category">按品类</option>
               <option value="cell_size">按占格数</option>
               <option value="total_items">盲盒总件数</option>
@@ -395,6 +396,7 @@
     </div>
   </div>
 
+  <script src="/static/clue-lines.js"></script>
   <script>
     const CAT_SHORT = {1:"战", 2:"工", 3:"珠", 4:"音", 5:"收", 6:"服"};
     const CAT_FULL = {1:"战术装备", 2:"工业物资", 3:"珠宝饰品", 4:"音像文件", 5:"收藏纪念", 6:"日用服饰"};
@@ -426,7 +428,11 @@
       const keySel = document.getElementById("mKey");
       keySel.innerHTML = "";
       keySel.style.display = kind === "total_items" ? "none" : "inline-block";
-      if (kind === "quality") {
+      for (const id of ["mCount","mCells","mTotalVal","mAvgVal"]) {
+        document.getElementById(id).hidden = kind === "all_outlines";
+      }
+      if (kind === "quality" || kind === "all_outlines") {
+        if (kind === "all_outlines") keySel.innerHTML = '<option value="CBA">C、B、A级</option>';
         for (const q of ["C","B","A","S","Z"]) {
           keySel.innerHTML += `<option value="${q}">${q}级</option>`;
         }
@@ -464,6 +470,22 @@
         body: JSON.stringify({monitor_index, interval_sec: 1.0})
       });
       await pollState();
+    }
+
+    async function changeForecastMode() {
+      const control = document.getElementById("forecastMode");
+      control.disabled = true;
+      try {
+        const response = await fetch("/api/forecast-mode", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({mode: control.value})
+        });
+        if (!response.ok) throw new Error("切换估价模式失败");
+      } catch (error) {
+        console.error(error);
+      } finally {
+        control.disabled = false;
+      }
     }
 
     async function changeVenue() {
@@ -551,48 +573,33 @@
 
     function renderClues(clues) {
       const box = document.getElementById("clueList");
-      const pills = [];
       const hq = clues.highest_quality;
       document.getElementById("capZ").className = !hq || hq === 5 ? "primary" : "";
       document.getElementById("capS").className = hq === 4 ? "primary" : "";
       document.getElementById("capA").className = hq === 3 ? "primary" : "";
-      if (hq && hq < 5) pills.push(`最高品质上限: ${Q_LABELS[hq]}级 (已剪枝更高品质)`);
-      if (clues.total_items != null) pills.push(`盲盒总件数: ${clues.total_items}件`);
-      for (const [q, st] of Object.entries(clues.by_quality || {})) {
-        const parts = [];
-        if (st.count != null) parts.push(`${st.count}件`);
-        if (st.total_cells != null) parts.push(`${st.total_cells}格`);
-        if (st.total_value != null) parts.push(`总价${fmt(st.total_value)}`);
-        if (st.avg_value != null) parts.push(`均价${fmt(st.avg_value)}`);
-        if (parts.length) pills.push(`${Q_LABELS[q]}级: ${parts.join(" / ")}`);
-      }
-      for (const [cid, st] of Object.entries(clues.by_category || {})) {
-        const parts = [];
-        if (st.count != null) parts.push(`${st.count}件`);
-        if (st.total_cells != null) parts.push(`${st.total_cells}格`);
-        if (st.total_value != null) parts.push(`总价${fmt(st.total_value)}`);
-        if (st.avg_value != null) parts.push(`均价${fmt(st.avg_value)}`);
-        if (parts.length) pills.push(`${CAT_FULL[cid]}: ${parts.join(" / ")}`);
-      }
-      for (const [sz, st] of Object.entries(clues.by_cell_size || {})) {
-        const parts = [];
-        if (st.count != null) parts.push(`${st.count}件`);
-        if (st.total_cells != null) parts.push(`${st.total_cells}格`);
-        if (st.total_value != null) parts.push(`总价${fmt(st.total_value)}`);
-        if (st.avg_value != null) parts.push(`均价${fmt(st.avg_value)}`);
-        if (parts.length) pills.push(`${sz}格藏品: ${parts.join(" / ")}`);
-      }
-      if (!pills.length) {
-        box.innerHTML = `<span style="color:var(--muted);font-size:12px;">暂未捕获到全局统计线索（点开「已有线索→表格」会自动读取）</span>`;
-      } else {
-        box.innerHTML = pills.map(p => `<span class="clue-pill">${p}</span>`).join("");
-      }
+
+      const lines = collectClueLines(clues, CAT_FULL, Q_LABELS);
+      const signature = JSON.stringify([lines, clues.ref_min, clues.ref_max]);
+      if (box.dataset.signature === signature) return;
+      box.dataset.signature = signature;
+      box.replaceChildren(...lines.map(text => {
+        const li = document.createElement("li");
+        li.textContent = text;
+        return li;
+      }));
+      document.getElementById("clueCount").textContent = `本局已读线索 · ${lines.length} 条`;
+      document.getElementById("clueEmpty").hidden = lines.length > 0;
+      const ref = document.getElementById("clueReference");
+      ref.hidden = clues.ref_min == null && clues.ref_max == null;
+      ref.textContent = `游戏参考估值　下限 ${fmt(clues.ref_min)}　上限 ${fmt(clues.ref_max)}`;
     }
 
     function renderHistogram(hist) {
       const wrap = document.getElementById("histWrap");
       if (!hist || !hist.length) {
         wrap.innerHTML = "";
+        document.getElementById("histMin").textContent = "--";
+        document.getElementById("histMax").textContent = "--";
         return;
       }
       const maxP = Math.max(...hist.map(b => b.prob), 0.001);
@@ -616,6 +623,8 @@
         if (data.meta && data.meta.venue) {
           const vs = document.getElementById("venueSelect");
           if (vs && vs.value !== data.meta.venue) vs.value = data.meta.venue;
+          const mode = document.getElementById("forecastMode");
+          if (!mode.disabled && data.meta.forecast_mode) mode.value = data.meta.forecast_mode;
         }
         isRunning = cap.running;
         const btn = document.getElementById("btnToggle");
@@ -640,11 +649,21 @@
         renderBoard(st.board_items || []);
         renderClues(st.clues || {});
 
+        document.getElementById("totalLabel").textContent = pred?.extra_items_iqr ? "尾部为空时的期望总价值" : "预测实际总价值（期望）";
         if (pred) {
           document.getElementById("valExpected").textContent = fmt(pred.expected_total);
           document.getElementById("valMedian").textContent = `中位数: ${fmt(pred.median_total)}`;
           document.getElementById("valIQR").textContent = `${fmtW(pred.p25)} ~ ${fmtW(pred.p75)}`;
           document.getElementById("valP10P90").textContent = `P10~P90: ${fmtW(pred.p10)} ~ ${fmtW(pred.p90)}`;
+          if (pred.p98 != null) {
+            document.getElementById("valP10P90").textContent += (pred.extra_items_iqr ? " · 尾部为空 2% 上限 " : " · 2% 上限 ") + fmtW(pred.p98);
+          } else if (pred.p98_unavailable_reason) {
+            document.getElementById("valP10P90").textContent += " · 2% 上限：" + pred.p98_unavailable_reason;
+          }
+          if (pred.extra_items_iqr) {
+            document.getElementById("valP10P90").textContent += " · 尾部有货核心区间 " + pred.extra_items_iqr.map(fmtW).join(" ~ ");
+            document.getElementById("valP10P90").textContent += " · 有货 2% 上限 " + (pred.extra_items_p98 != null ? fmtW(pred.extra_items_p98) : "样本不足");
+          }
           document.getElementById("valBidFair").textContent = fmt(pred.recommended_bid_fair);
           document.getElementById("valBidSafe").textContent = `稳健止损: ${fmt(pred.recommended_bid_safe)}`;
           document.getElementById("valKnown").textContent = fmt(pred.known_expected);

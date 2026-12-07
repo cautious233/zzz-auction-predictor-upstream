@@ -17,7 +17,7 @@ class CaptureTests(unittest.TestCase):
         owners = []
         screen = SimpleNamespace(monitors=[None, {}], grab=lambda _: np.zeros((1, 1, 4), np.uint8))
 
-        def receive(_):
+        def receive(_, captured):
             owners.append(threading.current_thread())
             if len(owners) == 1:
                 first_frame.set()

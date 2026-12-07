@@ -31,7 +31,7 @@
   .hud.capture-visible .cap-tip { display: inline-block; }
 
   .hud {
-    min-height: 100vh;
+    position: relative;
     display: flex;
     flex-direction: column;
     background: linear-gradient(160deg, rgba(13,16,24,0.93), rgba(10,12,18,0.86));
@@ -118,7 +118,16 @@
   .mc.dashed { opacity: .42; }
   .mini-side { font-size: 9.5px; color: #8b98ac; line-height: 1.5; }
   .mini-side b { color: #cbd5e1; font-weight: 600; }
+  .distribution { flex: 1; min-width: 0; margin-left: auto; color: #aeb9c9; font-size: 9.5px; }
+  .distribution-bars { display: flex; align-items: flex-end; gap: 1px; height: 23px; border-bottom: 1px solid #526073; }
+  .distribution-bars i { flex: 1; background: #edb340; border-radius: 2px 2px 0 0; }
+  .distribution-axis { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 
+  .clue-panel { position:absolute; inset:32px 0 0; background:#0b0e14; padding:8px 10px; display:flex; flex-direction:column; gap:6px; }
+  .clue-panel[hidden] { display:none; }
+  .clue-panel header { display:flex; align-items:center; justify-content:space-between; font-size:12px; }
+  .clues { flex:1; min-height:0; overflow-y: auto; padding-left: 17px; font-size: 11px; line-height: 1.55; color: #cbd5e1; }
+  #clueReference { font-size:11px; color:#cbd5e1; }
   .foot {
     display: flex; justify-content: space-between; align-items: center;
     font-size: 9.5px; color: #6b7789; margin-top: auto;
@@ -144,18 +153,18 @@
 
   <div class="body">
     <div class="hero">
-      <span class="hero-label">期望总价值</span>
+      <span class="hero-label" id="expectedLabel">期望总价值</span>
       <span class="hero-val" id="expected">--</span>
       <span class="hero-unit" id="expectedUnit"></span>
     </div>
 
     <div class="row2">
       <div class="box">
-        <div class="k">核心区间 P25~P75</div>
+        <div class="k" id="iqrLabel">核心区间 P25~P75</div>
         <div class="v blue" id="iqr">--</div>
       </div>
       <div class="box">
-        <div class="k">建议出价上限</div>
+        <div class="k" id="bidLabel">建议出价上限</div>
         <div class="v green" id="bid">--</div>
       </div>
     </div>
@@ -166,7 +175,7 @@
         <div class="v" id="safe">--</div>
       </div>
       <div class="box">
-        <div class="k">已露 / 未知</div>
+        <div class="k" id="cellsLabel">已露 / 未知</div>
         <div class="v" id="cells">--</div>
       </div>
     </div>
@@ -176,8 +185,14 @@
       <div class="mini-side">
         <div>已显露 <b id="itemCount">0</b> 件</div>
         <div>参考下限 <b id="refMin">--</b></div>
-        <div id="clueCount">线索 0 条</div>
+        <div title="箱值的第98百分位，约2%的模拟箱值更高"><span id="p98Label">2% 上限</span> <b id="p98">--</b><span id="extraP98"></span></div>
+        <button type="button" class="tbtn" id="clueCount" aria-controls="cluePanel" aria-expanded="false">本局线索详情</button>
       </div>
+      <figure class="distribution" id="distribution" hidden>
+        <figcaption id="distributionTitle">总价值分布</figcaption>
+        <div class="distribution-bars" id="distributionBars"></div>
+        <div class="distribution-axis"><span id="distributionLow"></span><span id="distributionHigh"></span></div>
+      </figure>
     </div>
 
     <div class="foot">
@@ -185,8 +200,14 @@
       <span id="footLat"></span>
     </div>
   </div>
+  <section class="clue-panel" id="cluePanel" hidden>
+    <header>本局已读线索<button class="tbtn" id="closeClues">返回报价</button></header>
+    <ul class="clues" id="clueList" aria-label="本局已读线索"></ul>
+    <div id="clueReference" hidden></div>
+  </section>
 </div>
 
+<script src="/static/clue-lines.js"></script>
 <script>
 const Q = {1:"C",2:"B",3:"A",4:"S",5:"Z"};
 const hasApi = () => !!(window.pywebview && window.pywebview.api);
@@ -206,6 +227,23 @@ function splitVal(n) {
   return [Math.round(n).toLocaleString("en-US"), ""];
 }
 
+function renderDistribution(pred) {
+  const chart = document.getElementById("distribution");
+  const bins = pred?.histogram || [];
+  chart.hidden = !bins.length;
+  if (chart.hidden) return;
+  document.getElementById("distributionTitle").textContent = pred.extra_items_iqr ? "总价值分布 · 空尾" : "总价值分布";
+  const bars = document.getElementById("distributionBars");
+  const peak = Math.max(...bins.map(bin => bin.prob), 0.0001);
+  bins.forEach((bin, index) => {
+    const bar = bars.children[index] || bars.appendChild(document.createElement("i"));
+    bar.style.height = bin.prob > 0 ? Math.max(1, 22 * bin.prob / peak) + "px" : "0";
+    bar.title = wan(bin.low) + " ～ " + wan(bin.high) + "，概率 " + (bin.prob * 100).toFixed(1) + "%";
+  });
+  while (bars.children.length > bins.length) bars.lastElementChild.remove();
+  document.getElementById("distributionLow").textContent = wan(bins[0].low);
+  document.getElementById("distributionHigh").textContent = wan(bins[bins.length - 1].high);
+}
 function renderMini(items) {
   const grid = Array.from({length: 10}, () => Array.from({length: 12}, () => null));
   for (const it of items) {
@@ -226,6 +264,63 @@ function renderMini(items) {
   document.getElementById("mini").innerHTML = html;
 }
 
+function renderClues(cl, categories) {
+  const lines = collectClueLines(cl, categories, Q);
+  const list = document.getElementById("clueList");
+  const signature = JSON.stringify([lines, cl.ref_min, cl.ref_max]);
+  if (list.dataset.signature === signature) return;
+  list.dataset.signature = signature;
+  list.replaceChildren(...Array.from(lines, text => {
+    const li = document.createElement("li");
+    li.textContent = text;
+    return li;
+  }));
+  document.getElementById("clueCount").textContent = "本局已读线索 · " + lines.length + " 条";
+  const ref = document.getElementById("clueReference");
+  ref.hidden = cl.ref_min == null && cl.ref_max == null;
+  ref.textContent = "游戏参考估值　下限 " + (cl.ref_min?.toLocaleString("zh-CN") ?? "--") +
+    "　上限 " + (cl.ref_max?.toLocaleString("zh-CN") ?? "--");
+}
+
+function showClues(open) {
+  document.getElementById("cluePanel").hidden = !open;
+  document.getElementById("clueCount").setAttribute("aria-expanded", String(open));
+  document.getElementById(open ? "closeClues" : "clueCount").focus();
+}
+document.getElementById("clueCount").onclick = () => showClues(true);
+document.getElementById("closeClues").onclick = () => showClues(false);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !document.getElementById("cluePanel").hidden) showClues(false);
+});
+let lastPaintId = null;
+let chartRevision = null;
+let clueRevision = "";
+function showClueRevision(revision, clues, categories) {
+  if (revision && (!clueRevision || BigInt(revision) > BigInt(clueRevision))) {
+    clueRevision = revision;
+    renderClues(clues, categories);
+  }
+}
+async function followClues() {
+  for (;;) {
+    try {
+      const response = await fetch("/api/clues?since=" + clueRevision, {cache:"no-store"});
+      if (!response.ok) throw new Error("clue update");
+      const update = await response.json();
+      showClueRevision(update.revision, update.clues, update.categories);
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+}
+async function syncControls() {
+  if (!hasApi()) return;
+  const controls = await window.pywebview.api.get_controls();
+  const through = document.getElementById("btnThrough");
+  through.classList.toggle("on", controls.through);
+  through.textContent = controls.through ? "穿透开" : "穿透关";
+  document.getElementById("btnOpacity").textContent = controls.opacity + "%";
+}
 async function poll() {
   try {
     const res = await fetch("/api/state?t=" + Date.now(), { cache: "no-store" });
@@ -246,6 +341,14 @@ async function poll() {
       ? `第${st.round_num || "?"}回合 · ${st.phase || st.screen_type}`
       : (cap.running ? "监控中 · 未进入拍卖" : "待机（未开始捕获）");
 
+    const otherRange = pred && pred.extra_items_iqr;
+    document.getElementById("iqrLabel").textContent = otherRange ? "尾部为空 · 核心区间" : "核心区间 P25~P75";
+    document.getElementById("bidLabel").textContent = otherRange ? "建议出价上限 · 空尾" : "建议出价上限";
+    document.getElementById("p98Label").textContent = otherRange ? "2% 上限 · 空尾" : "2% 上限";
+    document.getElementById("p98").textContent = pred?.p98 != null ? wan(pred.p98) : (pred?.p98_unavailable_reason || "--");
+    document.getElementById("extraP98").textContent = otherRange ? " ／ 有货 " + (pred.extra_items_p98 != null ? wan(pred.extra_items_p98) : "样本不足") : "";
+    document.getElementById("expectedLabel").textContent = otherRange ? "尾部为空时的期望" : "期望总价值";
+    document.getElementById("cellsLabel").textContent = otherRange ? "尾部有货 · 核心区间" : "已露 / 未知";
     if (pred) {
       const [v, u] = splitVal(pred.expected_total);
       document.getElementById("expected").textContent = v;
@@ -254,7 +357,7 @@ async function poll() {
       document.getElementById("bid").textContent = wan(pred.recommended_bid_fair);
       document.getElementById("safe").textContent = wan(pred.recommended_bid_safe);
       document.getElementById("cells").textContent =
-        `${pred.revealed_cells} / ${Math.round(pred.unknown_cells)}`;
+        otherRange ? otherRange.map(wan).join(" ~ ") : `${pred.revealed_cells} / ${Math.round(pred.unknown_cells)}`;
       document.getElementById("refMin").textContent =
         st.clues && st.clues.ref_min ? wan(st.clues.ref_min) : "--";
     } else {
@@ -264,26 +367,32 @@ async function poll() {
       document.getElementById("expectedUnit").textContent = "";
     }
 
+    if (chartRevision !== d.prediction_revision) {
+      renderDistribution(pred);
+      chartRevision = d.prediction_revision;
+    }
     renderMini(st.board_items || []);
     document.getElementById("itemCount").textContent = (st.board_items || []).length;
 
     const cl = st.clues || {};
-    const nClue =
-      Object.keys(cl.by_quality || {}).length +
-      Object.keys(cl.by_category || {}).length +
-      Object.keys(cl.by_cell_size || {}).length +
-      (cl.total_items != null ? 1 : 0);
-    document.getElementById("clueCount").textContent = `线索 ${nClue} 条`;
+    showClueRevision(d.clue_revision, cl, meta.category_names || {});
 
     document.getElementById("footMsg").textContent =
       cap.last_error ? "⚠ " + String(cap.last_error).slice(0, 26) : (cap.running ? "运行中" : "未捕获");
     document.getElementById("footMsg").className = cap.last_error ? "warn" : "";
     document.getElementById("footLat").textContent =
       `识别 ${Math.round(cap.last_capture_ms || 0)}ms · 预测 ${Math.round(cap.last_predict_ms || 0)}ms`;
+    if (document.getElementById("cluePanel").hidden && d.trace_id && d.trace_id !== lastPaintId) {
+      const id = lastPaintId = d.trace_id;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (id === lastPaintId) fetch("/api/hud-painted/" + id, {method:"POST"}).catch(() => {});
+      }));
+    }
   } catch (e) {
     document.getElementById("footMsg").textContent = "⚠ 后端未连接";
     document.getElementById("footMsg").className = "warn";
   }
+  syncControls().catch(() => {});
   setTimeout(poll, 700);
 }
 
@@ -384,6 +493,7 @@ window.addEventListener("pywebviewready", () => {
 });
 
 loadHotkeyTips();
+followClues();
 poll();
 </script>
 </body>

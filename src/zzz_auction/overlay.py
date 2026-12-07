@@ -161,6 +161,9 @@ class HudController:
             pass
         return h
 
+    def get_controls(self) -> dict:
+        return {"through": self.click_through, "opacity": self.opacity}
+
     def toggle_click_through(self) -> bool:
         self.click_through = not self.click_through
         if self.hwnd:
