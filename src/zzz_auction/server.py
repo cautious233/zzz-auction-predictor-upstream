@@ -153,6 +153,7 @@ class AppEngine:
         self._forecast_ready = False
         self.last_predict_ms: float = 0.0
         self._state_snapshot: dict = self.tracker.state.model_dump()
+        self._forecast_context_snapshot = (self.catalog.venue, self.forecast_mode)
         self.trace_id = None
         self._pred_snapshot: Optional[dict] = None
         self.prediction_revision = 0
@@ -166,10 +167,21 @@ class AppEngine:
                 self.clue_revision = max(self.clue_revision + 1, time.monotonic_ns())
                 self._clue_changed.notify_all()
             self._state_snapshot = st_dict
+            self._forecast_context_snapshot = (self.catalog.venue, self.forecast_mode)
             if pred is not self.last_prediction:
                 self._pred_snapshot = pred.model_dump() if pred else None
                 self.last_prediction = pred
                 self.prediction_revision += 1
+
+    def _refresh_forecast_context(self) -> None:
+        # Caller holds _compute_lock. A quote is only reusable within its venue and mode.
+        self._forecast_key = None
+        self._forecast_ready = False
+        state = self.tracker.state
+        self._publish_snapshot(state, None)
+        if state.in_auction:
+            pred, _ = self._predict_on_evidence(state)
+            self._publish_snapshot(state, pred)
 
     def _predict_on_evidence(self, state):
         previous = self.last_prediction
@@ -295,9 +307,9 @@ def set_venue(req: VenueReq):
     if req.venue not in VENUE_PROFILES:
         raise HTTPException(status_code=400, detail="无效场次")
     with engine._compute_lock:
-        engine.catalog.set_venue(req.venue)
-    if engine.tracker.state.in_auction:
-        engine.recompute()
+        if req.venue != engine.catalog.venue:
+            engine.catalog.set_venue(req.venue)
+            engine._refresh_forecast_context()
     return get_state()
 
 
@@ -312,13 +324,7 @@ def set_forecast_mode(req: ForecastModeReq):
     with engine._compute_lock:
         if req.mode != engine.forecast_mode:
             engine.forecast_mode = req.mode
-            engine._forecast_key = None
-            engine._forecast_ready = False
-            state = engine.tracker.state
-            engine._publish_snapshot(state, None)
-            if state.in_auction:
-                pred, _ = engine._predict_on_evidence(state)
-                engine._publish_snapshot(state, pred)
+            engine._refresh_forecast_context()
     return get_state()
 
 
@@ -528,6 +534,7 @@ def get_state():
         revision = engine.prediction_revision
         clue_revision = engine.clue_revision
         trace_id = engine.trace_id
+        venue, forecast_mode = engine._forecast_context_snapshot
     return {
         "trace_id": trace_id,
         "prediction_revision": revision,
@@ -547,8 +554,8 @@ def get_state():
             "quality_labels": QUALITY_LABELS,
             "category_names": CATEGORY_NAMES,
             "sprites_loaded": len(engine.parser.sprites),
-            "venue": engine.catalog.venue,
-            "forecast_mode": engine.forecast_mode,
+            "venue": venue,
+            "forecast_mode": forecast_mode,
             "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
         },
     }
