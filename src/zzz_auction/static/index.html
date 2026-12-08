@@ -249,6 +249,10 @@
         <option value="upstream">标准估价</option>
         <option value="community">社区终盘估价</option>
       </select>
+      <select id="heroSelect" onchange="changeHero()" title="选择当前竞拍角色技能（留空表示不启用技能推导）"
+              style="background:rgba(255,255,255,0.08);color:var(--text);padding:4px 8px;max-width:190px;">
+        <option value="">无角色技能</option>
+      </select>
       <h1>绝区零 · 拍卖大亨实时预测器</h1>
       <span id="statusText" style="font-size:13px;color:var(--muted);">
         <span id="statusDot" class="status-dot"></span><span id="statusLabel">待机中</span>
@@ -393,6 +397,25 @@
         显示「被占用」说明该组合键已被其它软件抢占，换一个即可。
       </div>
     </div>
+
+    <!-- 训练样本采集 -->
+    <div class="card">
+      <div class="card-title">
+        <span>训练样本采集（结算自动保存）</span>
+        <span id="sampleCount" style="color:var(--text);">0 张</span>
+      </div>
+      <div id="sampleList" style="font-size:12px;color:var(--muted);line-height:1.7;"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;">
+        <button onclick="captureSampleNow()">手动补存当前帧</button>
+        <span id="sampleMsg" style="font-size:12px;"></span>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.6;">
+        结算页<b>全部藏品揭示完</b>（无虚线、无灰框）时自动存一张到
+        <code>data/settlement_samples/</code>，文件名带场次与结算值。
+        存图同时写入 <code>index.json</code>（结算值 / 盘面格数 / 当时预测值 / 线索），
+        以后可直接用来校准先验。
+      </div>
+    </div>
     </div>
   </div>
 
@@ -496,6 +519,28 @@
         body: JSON.stringify({venue})
       });
       await pollState();
+    }
+
+    async function changeHero() {
+      const skill_id = document.getElementById("heroSelect").value || null;
+      await fetch("/api/hero", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({skill_id})
+      });
+      await pollState();
+    }
+
+    function renderHeroOptions(meta) {
+      const sel = document.getElementById("heroSelect");
+      if (!sel || !meta) return;
+      const list = meta.hero_skills || [];
+      if (sel.options.length !== list.length + 1) {
+        sel.innerHTML = '<option value="">无角色技能</option>' +
+          list.map(h => `<option value="${h.id}">${h.label}</option>`).join("");
+      }
+      const cur = meta.hero_skill_id || "";
+      if (sel.value !== cur) sel.value = cur;
     }
 
     async function resetMatch() {
@@ -620,6 +665,7 @@
         const st = data.state;
         const pred = data.prediction;
 
+        if (data.meta) renderHeroOptions(data.meta);
         if (data.meta && data.meta.venue) {
           const vs = document.getElementById("venueSelect");
           if (vs && vs.value !== data.meta.venue) vs.value = data.meta.venue;
@@ -836,6 +882,50 @@
       document.getElementById("hudOpacityVal").textContent = e.target.value + "%";
     });
 
+    // ---------------- 训练样本 ----------------
+    async function loadSamples() {
+      try {
+        const res = await fetch("/api/samples?t=" + Date.now(), { cache: "no-store" });
+        const d = await res.json();
+        document.getElementById("sampleCount").textContent = (d.count || 0) + " 张";
+        const box = document.getElementById("sampleList");
+        const list = (d.samples || []).slice(-6).reverse();
+        if (!list.length) {
+          box.innerHTML = '<span>还没有样本。打完一局结算时会自动保存。</span>';
+        } else {
+          box.innerHTML = list.map(s => {
+            const v = s.settlement_value ? (s.settlement_value / 10000).toFixed(1) + "万" : "未读到";
+            return `<div>· <b>${s.venue_name || s.venue}</b> ${v}
+              <span style="opacity:.7">(${s.board_cells}格 / 获拍价 ${fmt(s.winner_paid)})</span></div>`;
+          }).join("");
+        }
+        if (d.last_error) {
+          document.getElementById("sampleMsg").textContent = d.last_error;
+          document.getElementById("sampleMsg").style.color = "#f59e0b";
+        }
+      } catch (e) {}
+    }
+
+    async function captureSampleNow() {
+      const msg = document.getElementById("sampleMsg");
+      try {
+        const res = await fetch("/api/samples/capture", { method: "POST" });
+        const d = await res.json();
+        if (!res.ok) {
+          msg.textContent = d.detail || "保存失败";
+          msg.style.color = "#ef4444";
+        } else {
+          msg.textContent = "已保存：" + d.record.file;
+          msg.style.color = "var(--green)";
+          loadSamples();
+        }
+      } catch (e) {
+        msg.textContent = "保存失败：" + e;
+        msg.style.color = "#ef4444";
+      }
+      setTimeout(() => { msg.textContent = ""; }, 8000);
+    }
+
     async function pollLoop() {
       await pollState();
       setTimeout(pollLoop, 800);
@@ -844,6 +934,7 @@
     loadMonitors();
     onKindChange();
     loadHudConfig();
+    loadSamples();
     pollLoop();
   </script>
 </body>

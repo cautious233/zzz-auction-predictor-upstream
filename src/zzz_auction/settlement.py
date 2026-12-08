@@ -17,9 +17,10 @@ class SettlementJournal:
         self.clear()
         self.finished_panel = False
 
-    def bid(self, trace_id, venue, state, prediction, image):
+    def bid(self, trace_id, venue, state, prediction, image, hero_skill_id=None):
         self.pending = dict(frame_id=trace_id, bid_time=time.time(), venue=venue,
-                            state=state.model_dump(), prediction=prediction.model_dump())
+                            state=state.model_dump(), prediction=prediction.model_dump(),
+                            hero_skill_id=hero_skill_id)
         self.bid_image = image
 
     def panel(self, image):

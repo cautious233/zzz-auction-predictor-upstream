@@ -1189,6 +1189,20 @@ class MatchStateTracker:
         if screen_type == "debrief":
             self.state.screen_type = "debrief"
             self.state.in_auction = False
+            # 结算页会把全部藏品揭示出来，这里主动解析一次，
+            # 供「反哺训练样本采集」判断是否已完整显示（不参与预测）。
+            # 注意：结算页盘面在右侧（DEBRIEF 左边），坐标和竞拍页不同，
+            # 必须先用 DEBRIEF 锚点归一化，否则解析出来的形状全是错的。
+            try:
+                from .settlement_capture import normalize_settlement_frame
+
+                normalized = normalize_settlement_frame(frame_bgr)
+                if normalized is not None:
+                    items = self.parser.parse_board(normalized)
+                    if items:
+                        self.state.board_items = items
+            except Exception:
+                pass
             self.state.last_updated = now
             return self.state
 
