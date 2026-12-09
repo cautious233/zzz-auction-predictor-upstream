@@ -1,0 +1,35 @@
+name: Publish reviewed OneDragon v0.2.1
+on:
+  push:
+    branches: [publish/onedragon-v0.2.1]
+permissions:
+  contents: write
+concurrency: release-auction-predictor-v0.2.1
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 705d29541658b1098dbd96306d01e985e307dbd0
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: OneDragon-Anyone/plugin-tools
+          ref: v1
+          path: .plugin-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check repository
+        run: python .plugin-tools/scripts/validate_plugin.py --repo . --strict --expect-tag v0.2.1
+      - name: Package
+        run: python .plugin-tools/scripts/build_zip.py --repo . --out "$RUNNER_TEMP/dist"
+      - name: Check asset
+        run: python .plugin-tools/scripts/validate_plugin.py --zip "$RUNNER_TEMP/dist/auction_predictor.zip" --expect-tag v0.2.1 --expect-id auction_predictor
+      - name: Publish the verified source and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.1 "$RUNNER_TEMP/dist/auction_predictor.zip" --repo "$GITHUB_REPOSITORY" --target 705d29541658b1098dbd96306d01e985e307dbd0 --title "拍卖大亨估价助手 v0.2.1" --notes "选场页自动识别场次和角色技能。右上角悬浮窗放大期望箱值和核心区间，柱状图标出箱值和概率。修复待购卡片误收、价格尾缀和金额分隔符造成的重复计数。请在一条龙插件管理中导入 auction_predictor.zip。"
