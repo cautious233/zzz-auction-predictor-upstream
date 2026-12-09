@@ -35,6 +35,45 @@ def reference(line):
             return lo, hi
 
 
+def checked_clue(rows):
+    text = ""
+    for row in rows:
+        if row.startswith(("●", "我的出价", "可出价次数", "本轮已购")):
+            break
+        if re.fullmatch(r"[\d,.]+。?", row) and not re.search(r"(?:为|是|[:=])[\d,.]*$", text):
+            break
+        text += row
+        if "。" in row:
+            break
+    text = text.split("。", 1)[0].strip()
+    return "" if re.search(r"[?？]", text) else text
+
+
+def recorded_clues(rows):
+    # The closing drawer briefly shows the shop or bid controls underneath.
+    if any(re.search(r"本轮已购|购买线索|待购", row) for row in rows):
+        return []
+    clues = []
+    current = ""
+    for row in rows:
+        if re.search(r"我的出价|可出价次数", row):
+            break
+        tagged = "线索:" in row
+        row = row.split("线索:", 1)[-1]
+        if tagged or not current or current.endswith("。"):
+            if current:
+                clues.append(current.rstrip("。"))
+            current = row if re.search("显示|揭示|藏品|总价值|平均", row) else ""
+        elif re.match(r"(?:随机|显示|揭示|所有|已揭示)", row):
+            clues.append(current)
+            current = row
+        else:
+            current += row
+    if current:
+        clues.append(current.rstrip("。"))
+    return [text for text in clues if not re.search(r"[?？]", text)]
+
+
 @dataclass
 class Frame:
     scene: str = "idle"
@@ -45,6 +84,8 @@ class Frame:
     result: tuple | None = None
     round_no: int | None = None
     pieces: list = field(default_factory=list)
+    venue: str | None = None
+    skill: str | None = None
 
 
 def board_colors(pic):
@@ -208,6 +249,19 @@ class Reader:
 
         label = line("heading", (0.309, 0.12, 0.388, 0.155))
         if "估值" not in label and "参考" not in label:
+            strip = crop(image, 0, 0.811, 1, 0.83)
+            b, g, r = cv2.split(strip)
+            bright = (b < 90) & (g > 155) & (r > 185)
+            centers = (0.256, 0.5, 0.744)
+            marked = [x for x in centers if bright[:, round((x-.06)*strip.shape[1]):round((x+.06)*strip.shape[1])].mean() > 0.12]
+            if len(marked) == 1 and "拍卖大亨" in line("lobby", (0.098, 0.029, 0.161, 0.064)):
+                x = marked[0]
+                name = line("venue", (x-.036, .532, x+.037, .564))
+                f.scene = "lobby"
+                if name in ("大众场", "新贵场", "富豪场"):
+                    f.venue = name
+                f.skill = line("skill", (.896, .691, .966, .724))
+                return f
             label = line("resultlabel", (0.235, 0.41, 0.307, 0.437))
             if "价值" in label or "盲盒" in label:
                 f.scene = "settlement"
@@ -236,13 +290,7 @@ class Reader:
                     image, (0.568, 0.137, 0.951, 0.905), "drawer", detect=True
                 )
                 f.raw.extend(("drawer", s) for s in rows)
-                for row in rows:
-                    if "线索:" in row:
-                        row = row.split("线索:", 1)[1]
-                    if re.search("显示|揭示|藏品|总价值|平均", row):
-                        f.clues.append(row.strip("。"))
-                    elif f.clues and re.search(r"价值|[\d件格级。]", row):
-                        f.clues[-1] += row.strip("。")
+                f.clues.extend(recorded_clues(rows))
             return f
         f.colors, f.pieces = board_colors(image)
         for idx in range(3):
@@ -255,7 +303,7 @@ class Reader:
                 image, (0.702, top, 0.941, top + 0.113), f"card{idx}", detect=True
             )
             f.raw.extend((f"checked{idx}", s) for s in rows)
-            text = "".join(rows).split("。", 1)[0].strip()
+            text = checked_clue(rows)
             if text:
                 f.clues.append(text)
         return f

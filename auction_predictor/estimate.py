@@ -145,6 +145,7 @@ class Forecast:
     upper: int
     bins: list
     tail: dict | None = None
+    bin_edges: list | None = None
 
 
 def composition(colors, clues, model):
@@ -201,8 +202,8 @@ def predict(bounds, colors, clues, model, final=True, pieces=()):
         low, bid, high, upper = (
             np.rint(np.quantile(prices, [0.25, 0.30, 0.75, 0.98])).astype(int).tolist()
         )
-        bins = np.histogram(prices, 16)[0].tolist()
-        return Forecast(bid, round(float(prices.mean())), low, high, upper, bins)
+        bins, edges = np.histogram(prices, 16)
+        return Forecast(bid, round(float(prices.mean())), low, high, upper, bins.tolist(), bin_edges=edges.tolist())
     ceiling = bounds[1] if final else max(bounds[1], model["prior_upper"], floor + 1)
     if floor > ceiling:
         return None
@@ -232,13 +233,13 @@ def predict(bounds, colors, clues, model, final=True, pieces=()):
     if b - a < 1e-9:
         if ceiling != floor:
             return None
-        return Forecast(floor, floor, floor, floor, floor, [1])
+        return Forecast(floor, floor, floor, floor, floor, [1], bin_edges=[floor, floor])
 
     def quantile(p):
         return round(1e6 * math.exp(distribution.inv_cdf(a + p * (b - a))))
 
     prices = [quantile((i + 0.5) / 1024) for i in range(1024)]
-    hist, _ = np.histogram(prices, bins=16, range=(floor, ceiling))
+    hist, edges = np.histogram(prices, bins=16, range=(floor, ceiling))
     bid = quantile(0.3)
     if final and "risk_weights" in model:
         # A second estimate measures how far actual boxes exceed the displayed floor.
@@ -266,6 +267,7 @@ def predict(bounds, colors, clues, model, final=True, pieces=()):
         quantile(0.98),
         hist.tolist(),
         tail,
+        edges.tolist(),
     )
 
 

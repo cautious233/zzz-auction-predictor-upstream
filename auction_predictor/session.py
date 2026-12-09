@@ -34,6 +34,16 @@ class Session:
         self.round_no = frame.round_no or self.round_no
         for text in frame.clues:
             key = re.sub(r"[,。\s]", "", text).removeprefix("本场藏品的")
+            # A three-digit fraction in a price can be a misread thousands separator.
+            # Prefer a corroborating, explicitly grouped amount for the same sentence.
+            amount = re.search(r"(?:均价|价值)(?:为|是|[:=])(\d{1,3})([.,])(\d{3})$", text)
+            if amount:
+                dotted = re.sub(r"(\d)[.,](\d{3})$", r"\1.\2", text)
+                dotted_key = re.sub(r"[,。\s]", "", dotted).removeprefix("本场藏品的")
+                if amount[2] == "." and dotted_key.replace(".", "") in self.clues:
+                    continue
+                if amount[2] == ",":
+                    self.clues.pop(dotted_key, None)
             if key not in self.clues:
                 self.clues[key] = clue_fields(text)
                 if (

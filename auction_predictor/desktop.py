@@ -11,6 +11,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 import win32gui
+from one_dragon.base.controller.pc_game_window import PcGameWindow
+from one_dragon.base.controller.pc_screenshot.print_window_screencapper import PrintWindowScreencapper
+from one_dragon.base.geometry.rectangle import Rect
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
@@ -24,33 +27,27 @@ def price(n):
     return f"{n / 10000:,.2f} 万"
 
 
-def game_image():
-    handles = []
+def game_image(capper):
+    for title in ("绝区零", "絕區零", "Zenless Zone Zero"):
+        hwnd = win32gui.FindWindow(None, title)
+        if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            continue
+        rect = Rect(*win32gui.GetClientRect(hwnd))
+        if rect.width < 100 or rect.height < 100:
+            continue
+        capper.game_win.update_win_title(title)
+        if capper.game_win.get_hwnd() != hwnd:
+            capper.game_win.refresh_win()
+        rgb = capper.capture(rect)
+        if rgb is None or rgb[::16, ::16].max() == 0:
+            if win32gui.GetForegroundWindow() != hwnd:
+                raise RuntimeError("游戏窗口未返回画面，请切回游戏")
+            from PIL import ImageGrab
 
-    titles = {"绝区零", "絕區零", "Zenless Zone Zero"}
-
-    def collect(hwnd, _):
-        if (
-            win32gui.IsWindowVisible(hwnd)
-            and not win32gui.IsIconic(hwnd)
-            and win32gui.GetWindowText(hwnd).strip() in titles
-        ):
-            handles.append(hwnd)
-        return True
-
-    win32gui.EnumWindows(collect, None)
-    if not handles:
-        return None
-    hwnd = handles[0]
-    x, y = win32gui.ClientToScreen(hwnd, (0, 0))
-    _, _, w, h = win32gui.GetClientRect(hwnd)
-    # Grab the game client in physical desktop coordinates, including secondary monitors.
-    from PIL import ImageGrab
-
-    if w < 100 or h < 100:
-        return None
-    rgb = np.asarray(ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True))
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            x, y = win32gui.ClientToScreen(hwnd, (0, 0))
+            rgb = np.asarray(ImageGrab.grab((x, y, x + rect.width, y + rect.height), all_screens=True))
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    return None
 
 
 class Worker(C.QObject):
@@ -59,13 +56,19 @@ class Worker(C.QObject):
     def __init__(self, folder):
         super().__init__()
         self.folder = folder
-        self.session = Session(load_model())
-        self.venue = "新贵场"
+        self.session = Session(None)
+        self.venue = None
+        self.detected_venue = None
+        self.detected_role = None
+        self.in_lobby = False
         self.history = folder / "场次样本.sqlite"
         self.reader = None
+        self.capper = PrintWindowScreencapper(PcGameWindow(), 1920, 1080)
         self.signature = None
 
     def venue_model(self, venue):
+        if venue is None:
+            return None
         if venue == "新贵场":
             return load_model()
         with sqlite3.connect(self.history) as db:
@@ -83,11 +86,7 @@ class Worker(C.QObject):
     @C.Slot(bool, str)
     def scan(self, archive, venue):
         try:
-            if venue != self.venue:
-                self.session = Session(self.venue_model(venue))
-                self.venue = venue
-                self.signature = None
-            pic = game_image()
+            pic = game_image(self.capper)
             if pic is None:
                 self.done.emit({"status": "等待绝区零游戏窗口"})
                 return
@@ -97,8 +96,23 @@ class Worker(C.QObject):
             start = time.perf_counter()
             f = self.reader.read(pic)
             parsed = time.perf_counter()
+            if f.scene == "lobby":
+                if not self.in_lobby:
+                    self.session.clear()
+                self.detected_venue = f.venue
+                self.detected_role = next((role for role, (skill, _) in SKILLS.items()
+                                           if skill == f.skill), None)
+                self.in_lobby = True
+            elif f.scene in ("board", "drawer", "settlement"):
+                self.in_lobby = False
+            if venue == "自动识别场次":
+                venue = self.detected_venue
+            if venue != self.venue:
+                self.session = Session(self.venue_model(venue))
+                self.venue = venue
+                self.signature = None
             if (
-                self.venue != "新贵场"
+                self.venue and self.venue != "新贵场"
                 and f.result
                 and self.session.last_result != f.result
                 and self.session.round_no == 5
@@ -121,10 +135,12 @@ class Worker(C.QObject):
                 "board",
                 "drawer",
                 "settlement",
+                "lobby",
             ):
                 event = dict(
                     captured=capture,
                     venue=venue,
+                    detected_role=self.detected_role,
                     scene=f.scene,
                     ocr=f.raw,
                     read_ms=round((parsed - start) * 1000, 1),
@@ -147,9 +163,11 @@ class Worker(C.QObject):
                 "drawer": "已有线索",
                 "settlement": "结算",
                 "idle": "等待拍卖画面",
+                "lobby": "选择场次",
                 "unsupported_aspect": "当前仅支持 16:9 游戏窗口",
             }[f.scene]
-            self.done.emit({"status": status, "state": state, "event": event})
+            self.done.emit({"status": status, "state": state, "event": event,
+                            "venue": venue, "role": self.detected_role})
         except Exception as err:  # noqa: BLE001 - every worker request must release the UI's busy flag
             self.done.emit({"status": "捕获失败 · " + str(err)})
 
@@ -165,20 +183,59 @@ class Bars(W.QWidget):
     def __init__(self):
         super().__init__()
         self.values = []
-        self.setFixedHeight(28)
+        self.edges = []
+        self.setFixedHeight(94)
 
     def paintEvent(self, _):
-        if not self.values:
+        if not self.values or not self.edges or not sum(self.values):
             return
         p = G.QPainter(self)
-        step = self.width() / len(self.values)
+        font = self.font()
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.setPen(G.QColor("#cad4dc"))
+        p.drawText(0, 12, "总箱值分布（万） · 每柱为该区间概率")
+        left, top, bottom = 34, 24, 58
+        width = self.width() - left - 2
+        step = width / len(self.values)
         peak = max(1, max(self.values))
+        p.drawText(0, top + 5, f"{100 * peak / sum(self.values):.0f}%")
+        p.drawText(0, bottom, "0%")
+        p.setPen(G.QColor("#49515f"))
+        for y in (top, bottom):
+            p.drawLine(left, y, left + width, y)
         for i, n in enumerate(self.values):
-            h = (self.height() - 1) * n / peak
+            h = (bottom - top) * n / peak
             p.fillRect(
-                C.QRectF(i * step, self.height() - h, max(1, step - 2), h),
+                C.QRectF(left + i * step, bottom - h, max(1, step - 2), h),
                 G.QColor("#73caad"),
             )
+        p.setPen(G.QColor("#cad4dc"))
+        low, high = self.edges[0], self.edges[-1]
+        for value, fraction in ((low, 0), ((low + high) / 2, .5), (high, 1)):
+            label = f"{value / 10000:.1f}"
+            length = p.fontMetrics().horizontalAdvance(label)
+            x = left + fraction * (width - length)
+            p.drawText(round(x), 74, label)
+        i = self.values.index(peak)
+        lo, hi = (v / 10000 for v in self.edges[i:i + 2])
+        p.drawText(0, 91, f"最高一档  {lo:.1f}–{hi:.1f} 万   ·   {100 * peak / sum(self.values):.1f}%")
+
+
+SKILLS = {
+    "挽昼": ("高阶线索", "选购时只出现四星及以上线索"),
+    "蕾米埃尔·丹": ("品质全显", "第 4 回合揭示所有藏品的品质"),
+    "星见雅": ("逐级揭示", "前 3 回合依次揭示 C、B、A 级藏品的轮廓与品质"),
+    "薇薇安·班希": ("线索窃取", "第 2、3 回合选购后，各取得一条对手的个人线索"),
+    "卡芙卡": ("Z级检测", "首回合得知 Z 级藏品件数"),
+    "南宫羽": ("贵重检测", "首回合揭示珠宝饰品和收藏纪念的轮廓"),
+    "佩洛伊斯": ("免费线索", "前 4 回合合计可额外免费选购三条线索"),
+    "艾莲·乔": ("收藏揭示", "前 4 回合依次揭示收藏纪念的数量、轮廓、品质与品类、部分完整信息"),
+    "赛维里安·洛威尔": ("额外揭示", "拍得线索时额外揭示两件随机藏品"),
+    "叶瞬光": ("品类揭示", "前 3 回合各揭示一个不同品类的轮廓与品质"),
+    "菲欧妮·蕾法爱菈": ("额外线索", "首回合可加购一条线索，第 2 至 4 回合成功发起抢拍可获得两条线索"),
+    "妮可·德玛拉": ("轮廓透视", "前两回合各揭示一个品类的品质与品类，第 4 回合揭示已知品质的轮廓"),
+}
 
 
 class Hud(W.QWidget):
@@ -191,28 +248,107 @@ class Hud(W.QWidget):
             | C.Qt.WindowType.WindowDoesNotAcceptFocus,
         )
         self.passthrough = True
+        self.setWindowTitle("拍卖估价 · 悬浮窗")
         self.setWindowFlag(C.Qt.WindowType.WindowTransparentForInput, True)
-        self.setStyleSheet(
-            "background:#182329;color:#f2f5f6; font: 13px 'Microsoft YaHei UI'"
-        )
-        self.setWindowOpacity(0.86)
+        self.setAttribute(C.Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet("""
+            QFrame#card {background: #171b23; border: 1px solid #665434; border-radius: 9px;}
+            QLabel {background: transparent; color: #d6dce5; font: 12px 'Microsoft YaHei UI';}
+            QLabel#venue {background: #393123; color: #ffcf72; font-weight: bold; padding: 2px 6px; border-radius: 4px;}
+            QLabel#bid {color: #ffcd69; font: bold 22px 'Microsoft YaHei UI';}
+            QLabel#muted {color: #b0bac9; font-size: 11px;}
+            QLabel#skill {color: #a8d5d0;}
+        """)
+        self.setWindowOpacity(0.95)
         box = W.QVBoxLayout(self)
-        self.label = W.QLabel("等待拍卖画面")
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSizeConstraint(W.QLayout.SizeConstraint.SetFixedSize)
+        card = W.QFrame()
+        card.setObjectName("card")
+        card.setFixedWidth(286)
+        box.addWidget(card)
+        body = W.QVBoxLayout(card)
+        body.setContentsMargins(12, 8, 12, 9)
+        body.setSpacing(3)
+        head = W.QHBoxLayout()
+        self.venue = W.QLabel("场次待识别")
+        self.venue.setObjectName("venue")
+        self.phase = W.QLabel("等待拍卖画面")
+        self.phase.setObjectName("muted")
+        head.addWidget(self.venue)
+        head.addStretch()
+        head.addWidget(self.phase)
+        body.addLayout(head)
+        self.skill = W.QLabel()
+        self.skill.setObjectName("skill")
+        self.skill.setWordWrap(True)
+        body.addWidget(self.skill)
+        self.effect = W.QLabel()
+        self.effect.setObjectName("muted")
+        self.effect.setWordWrap(True)
+        body.addWidget(self.effect)
+        self.caption = W.QLabel("建议报价")
+        self.caption.setObjectName("muted")
+        body.addWidget(self.caption)
+        self.bid = W.QLabel()
+        self.bid.setObjectName("bid")
+        body.addWidget(self.bid)
+        self.label = W.QLabel()
+        self.label.setWordWrap(True)
+        body.addWidget(self.label)
         self.chart = Bars()
-        box.addWidget(self.label)
-        box.addWidget(self.chart)
-        self.move(16, 80)
-        self.setFixedWidth(290)
+        body.addWidget(self.chart)
+        self.manual_position = False
+        self.set_role("")
+        self.set_quote(None, 0)
+
+    def set_role(self, role):
+        entry = SKILLS.get(role)
+        self.skill.setText(f"{role}  ·  {entry[0]}" if entry else "角色技能  ·  待识别")
+        self.effect.setText(entry[1] if entry else "")
+        self.effect.setVisible(bool(entry))
+
+    def set_quote(self, quote, count):
+        self.bid.setVisible(bool(quote))
+        self.caption.setVisible(bool(quote))
+        self.chart.setVisible(bool(quote))
+        self.chart.values = quote["bins"] if quote else []
+        self.chart.edges = quote["bin_edges"] if quote else []
+        self.chart.update()
+        if quote:
+            self.bid.setText(price(quote["bid"]))
+            self.label.setText(
+                f"期望　<b style='font-size:20px'>{price(quote['mean'])}</b><br>"
+                f"核心　<b style='font-size:18px'>{price(quote['low'])} – {price(quote['high'])}</b><br>"
+                f"2% 上限　{price(quote['upper'])}　 ·　已读 {count} 条"
+            )
+        else:
+            self.label.setText(f"等待估价   ·   已读 {count} 条线索")
+
+    def anchor(self):
+        if self.manual_position:
+            return
+        for title in ("绝区零", "絕區零", "Zenless Zone Zero"):
+            hwnd = win32gui.FindWindow(None, title)
+            if hwnd and not win32gui.IsIconic(hwnd):
+                _, _, w, _ = win32gui.GetClientRect(hwnd)
+                right, top = win32gui.ClientToScreen(hwnd, (w, 0))
+                hud = int(self.winId())
+                left, y, end, _ = win32gui.GetWindowRect(hud)
+                x = right - (end - left) - 16
+                if (x, top + 16) != (left, y):
+                    win32gui.SetWindowPos(hud, 0, x, top + 16, 0, 0, 0x15)
+                return
+        rect = self.screen().availableGeometry()
+        self.move(rect.right() - self.width() - 15, rect.top() + 16)
 
     def showEvent(self, event):
         super().showEvent(event)
-        ctypes.windll.user32.SetWindowDisplayAffinity(
-            wintypes.HWND(int(self.winId())), 0x11
-        )
+        self.raise_()
 
     def mousePressEvent(self, event):
         if event.button() == C.Qt.MouseButton.LeftButton and self.windowHandle():
-            self.windowHandle().startSystemMove()
+            self.manual_position = self.windowHandle().startSystemMove()
 
 
 class Hotkeys(C.QAbstractNativeEventFilter):
@@ -250,9 +386,16 @@ class Panel(W.QWidget):
         layout = W.QVBoxLayout(self)
         self.status = W.QLabel("正在启动")
         self.venue = W.QComboBox()
-        self.venue.addItems(["新贵场", "大众场", "富豪场"])
+        self.venue.addItems(["自动识别场次", "新贵场", "大众场", "富豪场"])
         self.venue.currentTextChanged.connect(self.new_game)
         layout.addWidget(self.venue)
+        self.role = W.QComboBox()
+        self.auto_role = None
+        self.role.addItem("自动识别角色技能")
+        for name, (skill, _) in SKILLS.items():
+            self.role.addItem(f"{name} · {skill}", name)
+        self.role.currentIndexChanged.connect(lambda _: self.hud.set_role(self.role.currentData() or self.auto_role))
+        layout.addWidget(self.role)
         self.details = W.QPlainTextEdit(readOnly=True)
         self.record = W.QCheckBox("文字变化时保存游戏客户区截图")
         layout.addWidget(self.status)
@@ -302,13 +445,14 @@ class Panel(W.QWidget):
     def new_game(self):
         self.discard_pending = self.busy
         self.reset_session.emit()
-        self.hud.label.setText("等待新盘面")
-        self.hud.chart.values = []
-        self.hud.chart.update()
+        self.hud.venue.setText(self.venue.currentText())
+        self.hud.phase.setText("等待新盘面")
+        self.hud.set_quote(None, 0)
         self.details.clear()
         self.write_page("等待新盘面")
 
     def tick(self):
+        self.hud.anchor()
         if self.capture.isChecked() and not self.busy:
             self.busy = True
             self.scan.emit(self.record.isChecked(), self.venue.currentText())
@@ -344,8 +488,17 @@ class Panel(W.QWidget):
         if self.discard_pending:
             self.discard_pending = False
             return
-        self.status.setText(self.venue.currentText() + "  ·  " + msg["status"])
+        venue = msg.get("venue")
+        if "venue" in msg:
+            self.hud.venue.setText(venue or "场次待识别")
+            self.auto_role = msg.get("role")
+            self.hud.set_role(self.role.currentData() or self.auto_role)
+        self.status.setText(self.hud.venue.text() + "  ·  " + msg["status"])
         st = msg.get("state")
+        phase = msg["status"]
+        if st and st.get("round") and phase in ("盘面", "已有线索"):
+            phase = f"第 {st['round']} 回合 · {phase}"
+        self.hud.phase.setText(phase)
         if not st:
             return
         quote = st["quote"]
@@ -362,13 +515,11 @@ class Panel(W.QWidget):
         else:
             parts.append(
                 "等待可信参考估值"
-                if self.venue.currentText() == "新贵场"
-                else "等待终盘和本场次至少 5 个本机结算样本"
+                if venue == "新贵场"
+                else ("等待终盘和本场次至少 5 个本机结算样本" if venue else "等待识别场次，可在控制台手动选择")
             )
         parts.append(f"已读 {len(clues)} 条线索")
-        self.hud.label.setText("\n".join(parts))
-        self.hud.chart.values = quote["bins"] if quote else []
-        self.hud.chart.update()
+        self.hud.set_quote(quote, len(clues))
         if st["bounds"]:
             parts.append("参考估值 " + " – ".join(map(price, st["bounds"])))
         if st["result"]:
@@ -409,6 +560,7 @@ class Panel(W.QWidget):
             ctypes.windll.user32.UnregisterHotKey(None, key)
         self.thread.quit()
         self.thread.wait()
+        self.worker.capper.cleanup()
         self.hud.close()
         super().closeEvent(event)
 
