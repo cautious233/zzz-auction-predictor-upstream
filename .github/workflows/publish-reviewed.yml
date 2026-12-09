@@ -1,0 +1,35 @@
+name: Publish reviewed OneDragon v0.2.0
+on:
+  push:
+    branches: [publish/onedragon-v0.2.0]
+permissions:
+  contents: write
+concurrency: release-auction-predictor-v0.2.0
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 2c7fe3062a151951fd70e1fe4b1230b99211fa6f
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: OneDragon-Anyone/plugin-tools
+          ref: v1
+          path: .plugin-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check repository
+        run: python .plugin-tools/scripts/validate_plugin.py --repo . --strict --expect-tag v0.2.0
+      - name: Package
+        run: python .plugin-tools/scripts/build_zip.py --repo . --out "$RUNNER_TEMP/dist"
+      - name: Check asset
+        run: python .plugin-tools/scripts/validate_plugin.py --zip "$RUNNER_TEMP/dist/auction_predictor.zip" --expect-tag v0.2.0 --expect-id auction_predictor
+      - name: Publish the verified source and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.0 "$RUNNER_TEMP/dist/auction_predictor.zip" --repo "$GITHUB_REPOSITORY" --target 2c7fe3062a151951fd70e1fe4b1230b99211fa6f --title "拍卖大亨估价助手 v0.2.0" --notes "独立的一条龙插件。默认新贵场，使用宿主 OCR 和 Qt，仅分发插件源码、拟合系数和许可证。安装时选择 auction_predictor.zip。"
