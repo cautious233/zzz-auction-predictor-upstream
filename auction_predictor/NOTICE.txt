@@ -1,0 +1,4 @@
+本包为一条龙拍卖估价插件的独立实现，许可见同目录 LICENSE。
+运行时由用户已安装的一条龙提供 OCR 和图形库，插件不随包分发这些组件。
+如认为本包内容侵犯您的权利，请注明涉及的文件路径联系维护者；核实后会移除侵权内容。
+https://github.com/cautious233/zzz-auction-predictor/issues

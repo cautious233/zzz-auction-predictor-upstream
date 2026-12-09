@@ -1,0 +1,9 @@
+name: Publish plugin
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    uses: OneDragon-Anyone/plugin-tools/.github/workflows/reusable-release.yml@v1

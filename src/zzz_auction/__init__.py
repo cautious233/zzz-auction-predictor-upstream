@@ -1,1 +1,0 @@
-"""ZZZ Auction Predictor package."""
