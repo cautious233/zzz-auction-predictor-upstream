@@ -20,6 +20,10 @@
 
 权利人可以通过项目维护者的反馈仓库注明涉及的内容和路径，维护者核实后会移除侵权内容。[联系维护者](https://github.com/cautious233/zzz-auction-predictor/issues)
 
+### Windows 子进程说明
+
+点击应用后，插件检查一条龙安装目录里的 `.venv\Scripts\pythonw.exe` 是否存在，再以参数列表启动 `-m auction_predictor.desktop`，并传入一条龙为本插件分配的数据目录。调用直接使用这个固定路径；缺少宿主解释器时会在界面提示启动失败。子进程运行 Qt 控制台、悬浮窗与 OCR 工作线程，关闭控制台即可结束捕获并退出。启动输出保存在插件数据目录的 `startup.log`。[发布版本的启动入口](https://github.com/cautious233/zzz-auction-predictor-upstream/blob/v0.2.0/auction_predictor/app.py#L19-L41)
+
 [独立插件完整源码、校准工具及发布工作流](https://github.com/cautious233/zzz-auction-predictor-upstream/tree/plugin/onedragon-independent)
 
 ---
