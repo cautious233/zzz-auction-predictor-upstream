@@ -247,6 +247,13 @@ class Reader:
             f.raw.append((key, text))
             return text
 
+        # The translucent catalog leaves the live board's heading visible behind it.
+        panel = crop(image, .686, .04, .735, .095)
+        if np.mean((panel.min(axis=2) > 60) & (np.ptp(panel, axis=2) < 35)) > .60:
+            title = line("catalog", (.583, .043, .663, .087))
+            if "图鉴" in title or "筛选" in line("catalog_filter", (.905, .92, .963, .964)):
+                f.scene = "catalog"
+                return f
         label = line("heading", (0.309, 0.12, 0.388, 0.155))
         if "估值" not in label and "参考" not in label:
             strip = crop(image, 0, 0.811, 1, 0.83)

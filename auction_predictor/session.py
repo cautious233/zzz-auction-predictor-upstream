@@ -33,6 +33,10 @@ class Session:
             self.clear()
         self.round_no = frame.round_no or self.round_no
         for text in frame.clues:
+            text = text.replace("级隆品", "级藏品").replace("总占格放", "总占格数")
+            fields = clue_fields(text)
+            if "平均单件价值" in text and "数值" not in fields:
+                continue
             key = re.sub(r"[,。\s]", "", text).removeprefix("本场藏品的")
             # A three-digit fraction in a price can be a misread thousands separator.
             # Prefer a corroborating, explicitly grouped amount for the same sentence.
@@ -45,7 +49,16 @@ class Session:
                 if amount[2] == ",":
                     self.clues.pop(dotted_key, None)
             if key not in self.clues:
-                self.clues[key] = clue_fields(text)
+                if all(k in fields for k in ("分组", "对象", "指标", "数值")) and "随机" not in text:
+                    signature = ("分组", "对象", "指标", "数值")
+                    duplicate = next((old for old, clue in self.clues.items()
+                                      if "随机" not in clue["文本"] and
+                                      all(clue.get(k) == fields[k] for k in signature)), None)
+                    if duplicate is not None:
+                        if len(text) < len(self.clues[duplicate]["文本"]) and "为" in text:
+                            self.clues[duplicate] = fields
+                        continue
+                self.clues[key] = fields
                 if (
                     self.clues[key].get("筛选") in ("最高品质", "最高价值")
                     and self.pieces

@@ -2,7 +2,6 @@ import ctypes
 import html
 import json
 import os
-import sqlite3
 import sys
 import time
 from ctypes import wintypes
@@ -21,6 +20,7 @@ from PySide6 import QtWidgets as W
 from .estimate import load_model
 from .reader import Reader
 from .session import Session
+from .samples import GameSamples
 
 
 def price(n):
@@ -61,7 +61,7 @@ class Worker(C.QObject):
         self.detected_venue = None
         self.detected_role = None
         self.in_lobby = False
-        self.history = folder / "场次样本.sqlite"
+        self.history = GameSamples(folder / "场次样本.sqlite")
         self.reader = None
         self.capper = PrintWindowScreencapper(PcGameWindow(), 1920, 1080)
         self.signature = None
@@ -71,17 +71,10 @@ class Worker(C.QObject):
             return None
         if venue == "新贵场":
             return load_model()
-        with sqlite3.connect(self.history) as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS samples(venue TEXT, lo INTEGER, hi INTEGER, value INTEGER, cost INTEGER, PRIMARY KEY(venue,lo,hi,value,cost))"
-            )
-            samples = db.execute(
-                "SELECT lo,hi,value FROM samples WHERE venue=? ORDER BY rowid DESC LIMIT 100",
-                (venue,),
-            ).fetchall()
+        samples = self.history.fractions(venue)
         if len(samples) < 5:
             return None
-        return {"fractions": [(v - lo) / (hi - lo) for lo, hi, v in samples]}
+        return {"fractions": samples}
 
     @C.Slot(bool, str)
     def scan(self, archive, venue):
@@ -96,9 +89,12 @@ class Worker(C.QObject):
             start = time.perf_counter()
             f = self.reader.read(pic)
             parsed = time.perf_counter()
+            history_venue = self.detected_venue if venue == "自动识别场次" else venue
+            self.history.observe(f, history_venue, self.session.bounds, time.monotonic())
             if f.scene == "lobby":
                 if not self.in_lobby:
                     self.session.clear()
+                    self.session.model = self.venue_model(self.venue)
                 self.detected_venue = f.venue
                 self.detected_role = next((role for role, (skill, _) in SKILLS.items()
                                            if skill == f.skill), None)
@@ -111,30 +107,17 @@ class Worker(C.QObject):
                 self.session = Session(self.venue_model(venue))
                 self.venue = venue
                 self.signature = None
-            if (
-                self.venue and self.venue != "新贵场"
-                and f.result
-                and self.session.last_result != f.result
-                and self.session.round_no == 5
-                and self.session.bounds
-            ):
-                lo, hi = self.session.bounds
-                value, cost = f.result
-                if 0 < lo < hi and value > 0:
-                    with sqlite3.connect(self.history) as db:
-                        db.execute(
-                            "INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?)",
-                            (venue, lo, hi, value, cost),
-                        )
-                    self.session.model = self.venue_model(venue)
             self.session.ingest(f)
             state = self.session.snapshot()
+            if f.scene == "settlement":
+                state["result_status"] = "读数已稳定" if self.history.stable else "待核对"
             signature = (f.scene, repr(f.raw), repr(state))
             event = None
             if signature != self.signature and f.scene in (
                 "board",
                 "drawer",
                 "settlement",
+                "catalog",
                 "lobby",
             ):
                 event = dict(
@@ -162,6 +145,7 @@ class Worker(C.QObject):
                 "board": "盘面",
                 "drawer": "已有线索",
                 "settlement": "结算",
+                "catalog": "图鉴 · 暂停估价",
                 "idle": "等待拍卖画面",
                 "lobby": "选择场次",
                 "unsupported_aspect": "当前仅支持 16:9 游戏窗口",
@@ -173,6 +157,7 @@ class Worker(C.QObject):
 
     @C.Slot()
     def reset(self):
+        self.history.finish()
         self.session.clear()
         self.signature = None
         if self.reader:
@@ -184,6 +169,7 @@ class Bars(W.QWidget):
         super().__init__()
         self.values = []
         self.edges = []
+        self.core = None
         self.setFixedHeight(94)
 
     def paintEvent(self, _):
@@ -194,12 +180,21 @@ class Bars(W.QWidget):
         font.setPixelSize(11)
         p.setFont(font)
         p.setPen(G.QColor("#cad4dc"))
-        p.drawText(0, 12, "总箱值分布（万） · 每柱为该区间概率")
+        p.drawText(0, 12, "箱值分布（万）")
+        p.fillRect(90, 3, 9, 9, G.QColor("#648ba7"))
+        p.drawText(103, 12, "核心 50%")
         left, top, bottom = 34, 24, 58
         width = self.width() - left - 2
         step = width / len(self.values)
         peak = max(1, max(self.values))
-        p.drawText(0, top + 5, f"{100 * peak / sum(self.values):.0f}%")
+        peak_index = self.values.index(peak)
+        low, high = self.edges[0], self.edges[-1]
+        boundaries = []
+        if self.core and high > low:
+            boundaries = [left + width * max(0, min(1, (v - low) / (high - low))) for v in self.core]
+            p.fillRect(C.QRectF(boundaries[0], top, boundaries[1] - boundaries[0], bottom - top),
+                       G.QColor("#364d60"))
+        p.drawText(0, top + 5, f"{100 * peak / sum(self.values):.1f}%")
         p.drawText(0, bottom, "0%")
         p.setPen(G.QColor("#49515f"))
         for y in (top, bottom):
@@ -208,18 +203,20 @@ class Bars(W.QWidget):
             h = (bottom - top) * n / peak
             p.fillRect(
                 C.QRectF(left + i * step, bottom - h, max(1, step - 2), h),
-                G.QColor("#73caad"),
+                G.QColor("#ffcd69" if i == peak_index else "#73caad"),
             )
+        p.setPen(G.QPen(G.QColor("#9ec7e4"), 1, C.Qt.PenStyle.DashLine))
+        for x in boundaries:
+            p.drawLine(C.QPointF(x, top), C.QPointF(x, bottom))
         p.setPen(G.QColor("#cad4dc"))
-        low, high = self.edges[0], self.edges[-1]
         for value, fraction in ((low, 0), ((low + high) / 2, .5), (high, 1)):
             label = f"{value / 10000:.1f}"
             length = p.fontMetrics().horizontalAdvance(label)
             x = left + fraction * (width - length)
             p.drawText(round(x), 74, label)
-        i = self.values.index(peak)
-        lo, hi = (v / 10000 for v in self.edges[i:i + 2])
-        p.drawText(0, 91, f"最高一档  {lo:.1f}–{hi:.1f} 万   ·   {100 * peak / sum(self.values):.1f}%")
+        lo, hi = (v / 10000 for v in self.edges[peak_index:peak_index + 2])
+        p.setPen(G.QColor("#ffcd69"))
+        p.drawText(0, 91, f"最高柱  {lo:.1f}–{hi:.1f} 万   ·   {100 * peak / sum(self.values):.1f}%")
 
 
 SKILLS = {
@@ -314,6 +311,7 @@ class Hud(W.QWidget):
         self.chart.setVisible(bool(quote))
         self.chart.values = quote["bins"] if quote else []
         self.chart.edges = quote["bin_edges"] if quote else []
+        self.chart.core = (quote["low"], quote["high"]) if quote else None
         self.chart.update()
         if quote:
             self.bid.setText(price(quote["bid"]))
@@ -497,7 +495,7 @@ class Panel(W.QWidget):
         st = msg.get("state")
         phase = msg["status"]
         if st and st.get("round") and phase in ("盘面", "已有线索"):
-            phase = f"第 {st['round']} 回合 · {phase}"
+            phase = "最终拍卖 · 终盘估价" if st["round"] == 5 else f"第 {st['round']} 回合 · {phase}"
         self.hud.phase.setText(phase)
         if not st:
             return
@@ -524,7 +522,7 @@ class Panel(W.QWidget):
             parts.append("参考估值 " + " – ".join(map(price, st["bounds"])))
         if st["result"]:
             parts.append(
-                "结算箱值 "
+                "结算箱值" + (f"（{st['result_status']}）" if st.get("result_status") else "") + " "
                 + price(st["result"][0])
                 + "   获拍者花费 "
                 + price(st["result"][1])
@@ -560,6 +558,7 @@ class Panel(W.QWidget):
             ctypes.windll.user32.UnregisterHotKey(None, key)
         self.thread.quit()
         self.thread.wait()
+        self.worker.history.finish()
         self.worker.capper.cleanup()
         self.hud.close()
         super().closeEvent(event)

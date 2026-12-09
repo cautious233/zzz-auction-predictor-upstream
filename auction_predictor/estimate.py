@@ -25,7 +25,7 @@ def clue_fields(text):
             )
         else:
             dimension, key = "占格", group[3]
-    pattern = r"(平均单件价值|平均价值|总价值|总数量|总占格数|占格数|总数)(?:为|是|[:=])(\d+(?:,\d{3})*(?:\.\d+)?)(?![\d,.])"
+    pattern = r"(平均单件价值|平均价值|总价值|总数量|总占格数|占格数|总数)(?:为|是|[:=])?(\d+(?:,\d{3})*(?:\.\d+)?)(?![\d,.])"
     stat = re.search(pattern, text)
     info = {"文本": text}
     if text.startswith("已揭示"):
@@ -186,15 +186,55 @@ def composition(colors, clues, model):
     return max(1, empty_case), max(1, loaded_case)
 
 
+def conditioned_location(colors, pieces, clues, model, scenarios):
+    grades = dict(zip("CBASZ", model["cell_prices"]))
+    unit = float(np.average(model["cell_prices"], weights=model["grade_cells"]))
+    known = sum(colors.get(g, 0) for g in grades)
+    prior = math.exp(model["prior_log"]) * 1e6
+    location = prior + (sum(scenarios) / 2 - prior) * min(1, known / 120)
+    groups = {}
+    for clue in clues:
+        if all(k in clue for k in ("分组", "对象", "指标", "数值")):
+            groups.setdefault((clue["分组"], clue["对象"]), {})[clue["指标"]] = Decimal(clue["数值"])
+    # Each dimension partitions the same box. Combine alternatives without adding
+    # a size correction to a quality correction for the same items.
+    changes = {}
+    for (axis, key), stats in groups.items():
+        avg = stats.get("平均单件价值", stats.get("平均价值"))
+        total = stats.get("总价值")
+        if avg is None and total is None:
+            continue
+        area = int(key) if axis == "占格" else 1
+        if not 1 <= area <= 120:
+            continue
+        visible = []
+        for y, x, end_y, end_x, grade in pieces:
+            size = (end_y - y + 1) * (end_x - x + 1)
+            if (axis == "占格" and size == area) or (axis == "品质" and grade == key):
+                visible.append(size * grades.get(grade, unit))
+        exact = stats.get("总数量", stats.get("总数"))
+        at_least = minimum_count(avg, 120 // area) if avg is not None else None
+        count = int(exact) if exact is not None else max(len(visible), at_least or 1)
+        if count < len(visible) or count * area > 120:
+            continue
+        measured = float(total if total is not None else avg * count)
+        expected = sum(visible) + (count - len(visible)) * area * grades.get(key, unit)
+        changes[axis] = changes.get(axis, 0) + measured - expected
+    if changes:
+        location += sum(changes.values()) / len(changes)
+    return math.log(max(location, prior * .1) / 1e6)
+
+
 def predict(bounds, colors, clues, model, final=True, pieces=()):
     if not bounds or not colors or not model:
         return None
     floor = max(bounds[0], price_floor(clues))
+    samples = 3000 if final else 1024
     if "fractions" in model:
         if not final:
             return None
         prices = (
-            np.quantile(model["fractions"], (np.arange(1024) + 0.5) / 1024)
+            np.quantile(model["fractions"], (np.arange(samples) + 0.5) / samples)
             * (bounds[1] - bounds[0])
             + bounds[0]
         )
@@ -204,18 +244,13 @@ def predict(bounds, colors, clues, model, final=True, pieces=()):
         )
         bins, edges = np.histogram(prices, 16)
         return Forecast(bid, round(float(prices.mean())), low, high, upper, bins.tolist(), bin_edges=edges.tolist())
-    ceiling = bounds[1] if final else max(bounds[1], model["prior_upper"], floor + 1)
-    if floor > ceiling:
-        return None
-    x = features(bounds, colors)
-    location = (
-        float(np.dot(x, model["weights"]) + model["offset"])
-        if final
-        else model["prior_log"]
-    )
+    ceiling = max(bounds[1], model["prior_upper"], floor + 1)
+    location = model["prior_log"]
     tail = None
-    if final and "cell_prices" in model:
+    if "cell_prices" in model:
         bare, loaded = composition(colors, clues, model)
+        location = conditioned_location(colors, pieces, clues, model, (bare, loaded))
+    if final and "cell_prices" in model:
         tail = {}
         for name, value in (("尾部为空", bare), ("尾部有货", loaded)):
             scenario = NormalDist(math.log(value / 1e6), model["scatter"])
@@ -233,32 +268,14 @@ def predict(bounds, colors, clues, model, final=True, pieces=()):
     if b - a < 1e-9:
         if ceiling != floor:
             return None
-        return Forecast(floor, floor, floor, floor, floor, [1], bin_edges=[floor, floor])
+        return Forecast(floor, floor, floor, floor, floor, [samples], bin_edges=[floor, floor])
 
     def quantile(p):
         return round(1e6 * math.exp(distribution.inv_cdf(a + p * (b - a))))
 
-    prices = [quantile((i + 0.5) / 1024) for i in range(1024)]
+    prices = [quantile((i + 0.5) / samples) for i in range(samples)]
     hist, edges = np.histogram(prices, bins=16, range=(floor, ceiling))
     bid = quantile(0.3)
-    if final and "risk_weights" in model:
-        # A second estimate measures how far actual boxes exceed the displayed floor.
-        # Take its downside quantile when an absolute-price fit would bid higher.
-        z = float(
-            np.dot(spread_features(bounds, colors, pieces), model["risk_weights"])
-            + model["risk_lower"]
-        )
-        guard = bounds[0] + (ceiling - bounds[0]) / (
-            1 + math.exp(-max(-45, min(45, z)))
-        )
-        bid = max(floor, min(bid, round(guard)))
-        # Require two independent games to support a premium shape count. A single
-        # unusual box is weak evidence for spending above the game's lower estimate.
-        excess = np.maximum(
-            0, np.asarray(shape_features(pieces)) - model["shape_limit"]
-        )
-        support = math.exp(-float(np.sum(excess / model["shape_scale"])))
-        bid = round(floor + (bid - floor) * support)
     return Forecast(
         bid,
         round(sum(prices) / len(prices)),
