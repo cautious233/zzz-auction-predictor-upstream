@@ -1,0 +1,43 @@
+name: Publish reviewed OneDragon v0.2.2
+on:
+  push:
+    branches: [publish/onedragon-v0.2.2]
+permissions:
+  contents: write
+concurrency: release-auction-predictor-v0.2.2
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: a763bbdd656298315cf9afc97ce0ad3719ee01f9
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: OneDragon-Anyone/plugin-tools
+          ref: v1
+          path: .plugin-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check repository
+        run: python .plugin-tools/scripts/validate_plugin.py --repo . --strict --expect-tag v0.2.2
+      - name: Package
+        run: python .plugin-tools/scripts/build_zip.py --repo . --out "$RUNNER_TEMP/dist"
+      - name: Check asset
+        run: python .plugin-tools/scripts/validate_plugin.py --zip "$RUNNER_TEMP/dist/auction_predictor.zip" --expect-tag v0.2.2 --expect-id auction_predictor
+      - name: Publish the verified source and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.2 "$RUNNER_TEMP/dist/auction_predictor.zip" --repo "$GITHUB_REPOSITORY" --target a763bbdd656298315cf9afc97ce0ad3719ee01f9 --title "拍卖大亨估价助手 v0.2.2" --notes-file - <<'NOTES'
+          新贵场普通回合和最终竞价沿用同一估价模型。普通回合取 1024 个分位点，终盘取 3000 个。占格和品质分组的均价、总价及件数会参与估价。
+          
+          悬浮窗柱状图标出中间 50% 核心区间，并列出最高柱对应的金额档和概率。识别到图鉴时保留上一份报价。
+          
+          相同分组、指标和数值的非随机线索会合并。结算动画的读数先暂存，稳定后每局只确认一个样本。
+          
+          安装或更新：在一条龙「插件管理」导入附件 auction_predictor.zip。
+          NOTES
