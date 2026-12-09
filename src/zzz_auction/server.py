@@ -158,6 +158,7 @@ class AppEngine:
         self._seen_board_facts = set()
         self._forecast_board = []
         self._forecast_ready = False
+        self.capture_cutoff = 0.0
         self.last_predict_ms: float = 0.0
         self._state_snapshot: dict = self.tracker.state.model_dump()
         self._forecast_context_snapshot = (self.catalog.venue, self.forecast_mode, self.hero_skill_id)
@@ -207,7 +208,8 @@ class AppEngine:
             effective = effective_clues_with_hero_skill(
                 state.clues, self.hero_skill_id, state.round_num, state.board_items)
             state = state.model_copy(update={"clues": effective})
-        key = (self.catalog.venue, self.forecast_mode, self.hero_skill_id, forecast_clues(state))
+        key = (self.catalog.venue, self.forecast_mode, self.hero_skill_id,
+               self.forecast_mode == "community" and state.round_num >= 4, forecast_clues(state))
         if key == self._forecast_key and board <= self._seen_board_facts:
             return previous, 0.0
         started = time.perf_counter()
@@ -235,6 +237,8 @@ class AppEngine:
         received = time.perf_counter()
         captured = received if captured is None else captured
         with self._compute_lock:
+            if captured < self.capture_cutoff:
+                return
             started = time.perf_counter()
             before = self.tracker.state.clues.model_dump(mode="json")
             self.parser.ocr_trace = []
@@ -251,10 +255,10 @@ class AppEngine:
                 state.screen_type = "debrief"
             else:
                 state = self.tracker.update(frame_bgr)
-            self.settlement_frame = frame_bgr if state.screen_type == "debrief" else None
+            self.settlement_frame = frame_bgr
             if state.in_auction:
                 self.saved_sample = self.sample_error = None
-            elif self.settlement_frame is not None and self.saved_sample is None:
+            elif state.screen_type == "debrief" and self.saved_sample is None:
                 try:
                     self._save_settlement_sample()
                 except (OSError, ValueError, RuntimeError, cv2.error) as exc:
@@ -301,12 +305,12 @@ class AppEngine:
     def _save_settlement_sample(self):
         if self.settlement_frame is None:
             raise ValueError("当前画面不是结算页")
-        if self.saved_sample is not None:
-            return self.saved_sample
         frame = self.settlement_frame
         stats = samples.analyze_settlement_board(self.parser, frame)
         if not stats["ok"]:
             raise ValueError(stats["reason"])
+        if self.saved_sample is not None:
+            return self.saved_sample
         verified = self.settlements.read(frame, self.parser._ocr_roi, self.parser.read_amount_line)
         if verified:
             value, paid, source = verified["value"], verified["cost"], verified["value_source"]
@@ -488,12 +492,16 @@ def set_hero(req: HeroReq):
 
 @app.get("/api/samples")
 def get_samples():
-    items = samples.list_samples()
+    try:
+        items = samples.list_samples()
+        error = engine.sample_error
+    except (ValueError, OSError) as exc:
+        items, error = [], str(exc)
     return {
         "dir": str(samples.SAMPLES_DIR),
         "count": len(items),
         "samples": items[-30:],
-        "last_error": engine.sample_error,
+        "last_error": error,
     }
 
 
@@ -514,6 +522,11 @@ def get_monitors():
 
 @app.post("/api/capture/start")
 def start_capture(req: StartCaptureReq):
+    if not engine.worker.running or engine.worker.monitor_index != req.monitor_index:
+        with engine._compute_lock:
+            engine.capture_cutoff = time.perf_counter()
+            engine.settlements.clear()
+            engine.settlement_frame = engine.saved_sample = engine.sample_error = None
     engine.worker.start(monitor_index=req.monitor_index, interval_sec=req.interval_sec)
     return {"ok": True, "running": engine.worker.running}
 
@@ -521,6 +534,9 @@ def start_capture(req: StartCaptureReq):
 @app.post("/api/capture/stop")
 def stop_capture():
     engine.worker.stop()
+    with engine._compute_lock:
+        engine.capture_cutoff = time.perf_counter()
+        engine.settlements.clear()
     return {"ok": True, "running": engine.worker.running}
 
 
@@ -624,6 +640,7 @@ def get_state():
         clue_revision = engine.clue_revision
         trace_id = engine.trace_id
         venue, forecast_mode, hero_skill_id = engine._forecast_context_snapshot
+    sample_status = get_samples()
     return {
         "trace_id": trace_id,
         "prediction_revision": revision,
@@ -647,7 +664,8 @@ def get_state():
             "forecast_mode": forecast_mode,
             "hero_skill_id": hero_skill_id,
             "hero_skills": list_hero_skills(),
-            "samples_count": len(samples.list_samples()),
+            "samples_count": sample_status["count"],
+            "sample_error": sample_status["last_error"],
             "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
         },
     }

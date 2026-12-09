@@ -1167,7 +1167,8 @@ class MatchStateTracker:
         now = time.time()
         changed = self._frame_changed(frame_bgr)
         # Skip heavy OCR/parsing if already in auction and screen hasn't changed
-        if self.state.in_auction and not changed and self._pending_layout is None:
+        if (self.state.in_auction and not changed and self._pending_layout is None
+                and not (self._rank_frame and self._rank_frame[4])):
             self.last_changed = False
             self.state.last_updated = now
             return self.state
@@ -1268,16 +1269,23 @@ class MatchStateTracker:
                 markers = {(b.r0, b.c0) for b in accepted if not b.has_outline}
                 slots = set(events_by_slot)
                 context = (self.state.round_num, self.state.phase)
+                pending = {}
                 if previous_rank_frame and previous_rank_frame[0] == context:
-                    _, old_outlines, old_markers, old_slots = previous_rank_frame
+                    _, old_outlines, old_markers, old_slots, earlier = previous_rank_frame
+                    pending = {slot: rect for slot, rect in earlier.items()
+                               if slot in slots and rect in outlines}
                     new_slots, added = slots - old_slots, outlines - old_outlines
                     if (len(new_slots) == len(added) == 1 and old_slots <= slots
                             and old_outlines <= outlines and markers <= old_markers):
                         rect = next(iter(added))
                         r0, c0, r1, c1 = rect
                         if all(r0 <= r <= r1 and c0 <= c <= c1 for r, c in old_markers - markers):
-                            self._bind_rank(rect, events_by_slot[next(iter(new_slots))])
-                self._rank_frame = context, outlines, markers, slots
+                            pending[next(iter(new_slots))] = rect
+                for slot, rect in list(pending.items()):
+                    if events_by_slot[slot]:
+                        self._bind_rank(rect, events_by_slot[slot])
+                        del pending[slot]
+                self._rank_frame = context, outlines, markers, slots, pending
             if phase in ("公共线索", "抢拍阶段") and not checked_cards:
                 # A phase label can change while the old shop panel is still sliding out.
                 self.parser.parse_clue_texts(frame_bgr, self.state.clues, (870, 150, 1210, 320),

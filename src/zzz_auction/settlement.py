@@ -1,5 +1,6 @@
 """Match final quotes to settlement screens for later replay and evaluation."""
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -75,6 +76,14 @@ class SettlementJournal:
         return dict(value=value, cost=cost, profit=profit, ocr=raw, value_source=source)
 
     def save(self, result, image, verification):
+        try:
+            return self._write(result, image, verification)
+        except (OSError, cv2.error):
+            logging.getLogger(__name__).exception("Could not save settlement replay")
+        finally:
+            self.clear()
+
+    def _write(self, result, image, verification):
         key = self.pending["frame_id"]
         files = {}
         folder = self.directory / "settlements"
@@ -95,7 +104,6 @@ class SettlementJournal:
                    inside_extra_iqr=(extra[0] <= value <= extra[1]) if extra and value is not None else None)
         with (self.directory / "settlements.jsonl").open("a", encoding="utf8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-        self.clear()
         return row
 
     def observe(self, image, reader, line_reader=None):

@@ -6,6 +6,13 @@ from itertools import accumulate
 import math
 
 
+def slot_weights(items, item_weight, *, observed):
+    weights = [item_weight(item) for item in items]
+    if observed and not any(weights):
+        return [1.0] * len(items)
+    return weights
+
+
 def mean_totals(mean, count):
     """Integer totals whose mean rounds to the displayed two decimal places."""
     cents = round(mean * 100)
@@ -32,18 +39,20 @@ def needs_hidden(size, mean, pools):
 
 
 class MeanSampler:
-    def __init__(self, pools, item_weight, rng):
+    def __init__(self, pools, item_weight, rng, observed_count):
         self.rng = rng
         self.by_value = {}
         for key, pool in pools.items():
             shapes = defaultdict(list)
-            for it in pool:
-                shapes[it.rows, it.cols].append(it)
+            weights = slot_weights(pool, item_weight, observed=key < observed_count)
+            for it, weight in zip(pool, weights):
+                if weight:
+                    shapes[it.rows, it.cols].append((it, weight))
             for shape, items in shapes.items():
-                total = sum(item_weight(it) for it in items)
+                total = sum(weight for _, weight in items)
                 values = defaultdict(list)
-                for it in items:
-                    values[it.value].append((it, item_weight(it)/total))
+                for it, weight in items:
+                    values[it.value].append((it, weight/total))
                 self.by_value[key, shape] = values
         self.cache = {}
         self.group_cache = {}
@@ -156,17 +165,23 @@ def packed_hidden_draws(solid_mask, pool, catalog, min_cells, max_cells, rng, ma
     occupied = sum(1 << i for i, v in enumerate(solid_mask.flat) if v)
     by_shape = defaultdict(list)
     marker_bits = {}
+    shape_weights = defaultdict(list)
     denominators = {-1: sum(catalog.item_weight(it) for it in catalog.items)}
     for source, (r,c,items) in markers.items():
         marker_bits[1 << (r*cols+c)] = source
-        denominators[source] = sum(catalog.item_weight(it) for it in items)
-        for it in items:
-            by_shape[source,it.rows,it.cols].append(it)
+        weights = slot_weights(items, catalog.item_weight, observed=True)
+        denominators[source] = sum(weights)
+        for it, weight in zip(items, weights):
+            if weight:
+                by_shape[source,it.rows,it.cols].append(it)
+                shape_weights[source,it.rows,it.cols].append(weight)
     for it in pool:
-        by_shape[-1,it.rows,it.cols].append(it)
+        weight = catalog.item_weight(it)
+        if weight:
+            by_shape[-1,it.rows,it.cols].append(it)
+            shape_weights[-1,it.rows,it.cols].append(weight)
     anchors = sum(marker_bits)
-    cdfs = {shape: list(accumulate(catalog.item_weight(it) for it in items))
-            for shape, items in by_shape.items()}
+    cdfs = {shape: list(accumulate(weights)) for shape, weights in shape_weights.items()}
     rectangles = [[] for _ in range(rows*cols)]
     for i, options in enumerate(rectangles):
         r, c = divmod(i, cols)

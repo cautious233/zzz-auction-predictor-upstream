@@ -695,14 +695,14 @@
         renderBoard(st.board_items || []);
         renderClues(st.clues || {});
 
-        document.getElementById("totalLabel").textContent = pred?.extra_items_iqr ? "尾部为空时的期望总价值" : "预测实际总价值（期望）";
+        document.getElementById("totalLabel").textContent = pred?.visible_box_estimate ? "尾部为空时的期望总价值" : "预测实际总价值（期望）";
         if (pred) {
           document.getElementById("valExpected").textContent = fmt(pred.expected_total);
           document.getElementById("valMedian").textContent = `中位数: ${fmt(pred.median_total)}`;
           document.getElementById("valIQR").textContent = `${fmtW(pred.p25)} ~ ${fmtW(pred.p75)}`;
           document.getElementById("valP10P90").textContent = `P10~P90: ${fmtW(pred.p10)} ~ ${fmtW(pred.p90)}`;
           if (pred.p98 != null) {
-            document.getElementById("valP10P90").textContent += (pred.extra_items_iqr ? " · 尾部为空 2% 上限 " : " · 2% 上限 ") + fmtW(pred.p98);
+            document.getElementById("valP10P90").textContent += (pred.visible_box_estimate ? " · 尾部为空 2% 上限 " : " · 2% 上限 ") + fmtW(pred.p98);
           } else if (pred.p98_unavailable_reason) {
             document.getElementById("valP10P90").textContent += " · 2% 上限：" + pred.p98_unavailable_reason;
           }

@@ -232,7 +232,7 @@ function renderDistribution(pred) {
   const bins = pred?.histogram || [];
   chart.hidden = !bins.length;
   if (chart.hidden) return;
-  document.getElementById("distributionTitle").textContent = pred.extra_items_iqr ? "总价值分布 · 空尾" : "总价值分布";
+  document.getElementById("distributionTitle").textContent = pred.visible_box_estimate ? "总价值分布 · 空尾" : "总价值分布";
   const bars = document.getElementById("distributionBars");
   const peak = Math.max(...bins.map(bin => bin.prob), 0.0001);
   bins.forEach((bin, index) => {
@@ -342,12 +342,12 @@ async function poll() {
       : (cap.running ? "监控中 · 未进入拍卖" : "待机（未开始捕获）");
 
     const otherRange = pred && pred.extra_items_iqr;
-    document.getElementById("iqrLabel").textContent = otherRange ? "尾部为空 · 核心区间" : "核心区间 P25~P75";
-    document.getElementById("bidLabel").textContent = otherRange ? "建议出价上限 · 空尾" : "建议出价上限";
-    document.getElementById("p98Label").textContent = otherRange ? "2% 上限 · 空尾" : "2% 上限";
+    document.getElementById("iqrLabel").textContent = pred?.visible_box_estimate ? "尾部为空 · 核心区间" : "核心区间 P25~P75";
+    document.getElementById("bidLabel").textContent = pred?.visible_box_estimate ? "建议出价上限 · 空尾" : "建议出价上限";
+    document.getElementById("p98Label").textContent = pred?.visible_box_estimate ? "2% 上限 · 空尾" : "2% 上限";
     document.getElementById("p98").textContent = pred?.p98 != null ? wan(pred.p98) : (pred?.p98_unavailable_reason || "--");
     document.getElementById("extraP98").textContent = otherRange ? " ／ 有货 " + (pred.extra_items_p98 != null ? wan(pred.extra_items_p98) : "样本不足") : "";
-    document.getElementById("expectedLabel").textContent = otherRange ? "尾部为空时的期望" : "期望总价值";
+    document.getElementById("expectedLabel").textContent = pred?.visible_box_estimate ? "尾部为空时的期望" : "期望总价值";
     document.getElementById("cellsLabel").textContent = otherRange ? "尾部有货 · 核心区间" : "已露 / 未知";
     if (pred) {
       const [v, u] = splitVal(pred.expected_total);

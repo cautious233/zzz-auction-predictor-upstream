@@ -11,7 +11,7 @@ import numpy as np
 from .catalog import CollectibleCatalog
 from .category_mean import CategoryMean
 from .visible_box import visible_box_samples
-from .mean_clues import MeanSampler, needs_hidden, packed_hidden_draws
+from .mean_clues import MeanSampler, needs_hidden, packed_hidden_draws, slot_weights
 from .models import (
     AggregateClues,
     BoardItem,
@@ -422,8 +422,10 @@ class AuctionPredictor:
                         layout[i] = layout[i].model_copy(update=dict(r0=rr,c0=cc,r1=rr+h-1,c1=cc+w-1,
                                                                     has_outline=True))
                         pool = item_candidates[i]
-                        prior *= (sum(self.catalog.item_weight(it) for it in pool if (it.rows,it.cols)==(h,w))
-                                  / sum(self.catalog.item_weight(it) for it in pool))
+                        slot = slot_weights(pool, self.catalog.item_weight, observed=True)
+                        prior *= sum(p for it, p in zip(pool, slot) if (it.rows, it.cols) == (h, w)) / sum(slot)
+                    if not prior:
+                        continue
                     result = visible_box_samples(layout, item_candidates, self.catalog, clues, self.rng,
                                                  n_sim, with_mass=True, ranks=ranks)
                     if result is not None:
@@ -502,7 +504,7 @@ class AuctionPredictor:
 
         # Pre-filter quality pools and category pools (strictly excluding pruned qualities!)
         allowed_hidden = [it for it in self.catalog.items
-                          if it.quality not in excluded_quals_for_grey_and_unk
+                          if self.catalog.item_weight(it) > 0 and it.quality not in excluded_quals_for_grey_and_unk
                           and it.category_id not in excluded_cats_for_unk]
         q_pools: Dict[int, List[Collectible]] = {
             q: [
@@ -532,11 +534,9 @@ class AuctionPredictor:
 
         free_pool = [
             it
-            for it in self.catalog.items
-            if it.quality not in excluded_quals_for_grey_and_unk
-            and it.quality not in constrained_quals
+            for it in allowed_hidden
+            if it.quality not in constrained_quals
             and it.category_id not in constrained_cats
-            and it.category_id not in excluded_cats_for_unk
         ]
         if not free_pool:
             free_pool = allowed_hidden
@@ -583,7 +583,7 @@ class AuctionPredictor:
                         key = len(board_items) + len(hidden_keys)
                         pools[key] = options
                         hidden_keys[id(pool)] = key
-            sampler = MeanSampler(pools, self.catalog.item_weight, self.rng)
+            sampler = MeanSampler(pools, self.catalog.item_weight, self.rng, len(board_items))
 
         # 4. Run Monte Carlo simulations
         sim_totals = np.zeros(n_sim, dtype=np.float64)
@@ -729,6 +729,11 @@ class AuctionPredictor:
             if rem_cells > 0:
                 fill(rem_cells, rem_total_cnt, free_pool_arr, packed_items)
 
+            if clues.total_items is not None and (sum(q_cnt.values()) != clues.total_items
+                                                  or sum(q_cel.values()) != target_box):
+                sim_weights[s] = 0
+                continue
+
             for sz, mean in size_means.items():
                 evidence, replacements = sampler.condition(members[sz], mean)
                 mean_evidence[s] *= evidence
@@ -753,7 +758,7 @@ class AuctionPredictor:
                     size_vals[sz].append(new.value)
             # In a completed packing the hidden items have already been valued;
             # the in-game lower bound applies to their combined box total below.
-            if clues.ref_min is not None and not packed_draw:
+            if clues.ref_min is not None and not packed_draw and not extra_possible:
                 k_val = max(k_val, float(clues.ref_min))
             total_v = k_val + u_val
             log_w = 0.0
@@ -810,7 +815,8 @@ class AuctionPredictor:
                     matches = anchors[i].value == top
                     ties = sum(values.count(top) for values in size_vals.values())
                 sim_weights[s] *= (1 / ties if matches else 0)
-            if extra_possible and u_val == 0:
+            if extra_possible and (u_val == 0 or total_v < (clues.ref_min or 0)
+                                   or (clues.ref_max is not None and total_v > clues.ref_max)):
                 sim_weights[s] = 0
             if ((legal_shapes is not None and tuple(drawn_shapes) not in legal_shapes)
                     or (check_fit is not None and not check_fit(tuple(drawn_shapes)))):
@@ -854,6 +860,8 @@ class AuctionPredictor:
         # Normalize importance weights
         w_sum = sim_weights.sum()
         if w_sum <= 0:
+            if clues.total_items is not None:
+                raise NoRankSamples("没有满足总件数和占格约束的模拟样本")
             if ranks:
                 raise NoRankSamples("本批模拟未命中已定位的最高品质或最高价值线索")
             constraints_matched = False

@@ -5,6 +5,8 @@ from math import inf
 
 import numpy as np
 
+from .mean_clues import slot_weights
+
 
 def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False, ranks=None):
     """Sample catalog combinations conditional on all supported aggregate clues."""
@@ -32,7 +34,7 @@ def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False
                 if target is not None:
                     rules.append((target, target, lambda it, m=member, a=attr:
                                   (getattr(it, a) if a else 1) if m(it) else 0))
-            if row.avg_value is not None:
+            if row.avg_value is not None and (row.count, row.avg_value) != (0, 0):
                 cents = round(row.avg_value * 100)
                 # The game displays a mean rounded to two decimal places.
                 # Compare twice the sum in cents to (2*mean +/- 1) * count.
@@ -49,11 +51,13 @@ def visible_box_samples(board, pools, catalog, clues, rng, n, *, with_mass=False
     groups = []
     for pool in choices:
         buckets = defaultdict(list)
-        for it in pool:
-            buckets[tuple(f(it) for _, _, f in rules)].append(it)
+        for it, weight in zip(pool, slot_weights(pool, catalog.item_weight, observed=True)):
+            if weight:
+                buckets[tuple(f(it) for _, _, f in rules)].append((it, weight))
         group = []
-        for delta, items in buckets.items():
-            weights = np.array([catalog.item_weight(it) for it in items])
+        for delta, pairs in buckets.items():
+            items, weights = zip(*pairs)
+            weights = np.asarray(weights)
             mass = float(weights.sum())
             group.append((delta, mass, items, weights / mass))
         total_mass = sum(option[1] for option in group)

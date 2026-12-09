@@ -4,7 +4,7 @@ from math import gcd
 
 import numpy as np
 
-from .mean_clues import mean_totals
+from .mean_clues import mean_totals, slot_weights
 
 
 class CategoryMean:
@@ -39,8 +39,9 @@ class CategoryMean:
         self.optional = []
         for slot in slots:
             prices = [defaultdict(float), defaultdict(float)]
-            for it in slot:
-                prices[it.category_id == category][it.value] += catalog.item_weight(it)
+            for it, weight in zip(slot, slot_weights(slot, catalog.item_weight, observed=True)):
+                if weight:
+                    prices[it.category_id == category][it.value] += weight
             distributions = []
             for group in prices:
                 weights = np.array(list(group.values()))
