@@ -1,0 +1,41 @@
+name: Publish reviewed OneDragon v0.2.3
+on:
+  push:
+    branches: [publish/onedragon-v0.2.3]
+permissions:
+  contents: write
+concurrency: release-auction-predictor-v0.2.3
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 27fb6951259fcf3588dd7cec85dd7886645cd3a6
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: OneDragon-Anyone/plugin-tools
+          ref: v1
+          path: .plugin-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check repository
+        run: python .plugin-tools/scripts/validate_plugin.py --repo . --strict --expect-tag v0.2.3
+      - name: Package
+        run: python .plugin-tools/scripts/build_zip.py --repo . --out "$RUNNER_TEMP/dist"
+      - name: Check asset
+        run: python .plugin-tools/scripts/validate_plugin.py --zip "$RUNNER_TEMP/dist/auction_predictor.zip" --expect-tag v0.2.3 --expect-id auction_predictor
+      - name: Publish the verified source and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.3 "$RUNNER_TEMP/dist/auction_predictor.zip" --repo "$GITHUB_REPOSITORY" --target 27fb6951259fcf3588dd7cec85dd7886645cd3a6 --title "拍卖大亨估价助手 v0.2.3" --notes-file - <<'NOTES'
+          公开版仅在内存中识别游戏画面。首次启动新版会删除插件自己保存的旧截图，并整理历史文字日志。
+
+          OCR、已读线索、参考区间、报价和结算文字最多保留最近 50 局（含当前局）。开始第 51 局会自动清理最早一局。估价模型与 v0.2.2 相同。
+
+          安装或更新：在一条龙插件商店更新，或在插件管理中导入附件 auction_predictor.zip。
+          NOTES
