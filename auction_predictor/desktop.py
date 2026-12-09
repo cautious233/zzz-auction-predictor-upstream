@@ -1,6 +1,5 @@
 import ctypes
 import html
-import json
 import os
 import sys
 import time
@@ -18,6 +17,7 @@ from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
 from .estimate import load_model
+from .journal import RoundJournal
 from .reader import Reader
 from .session import Session
 from .samples import GameSamples
@@ -76,8 +76,8 @@ class Worker(C.QObject):
             return None
         return {"fractions": samples}
 
-    @C.Slot(bool, str)
-    def scan(self, archive, venue):
+    @C.Slot(str)
+    def scan(self, venue):
         try:
             pic = game_image(self.capper)
             if pic is None:
@@ -122,6 +122,7 @@ class Worker(C.QObject):
             ):
                 event = dict(
                     captured=capture,
+                    sample_id=self.history.game,
                     venue=venue,
                     detected_role=self.detected_role,
                     scene=f.scene,
@@ -130,16 +131,6 @@ class Worker(C.QObject):
                     estimate_ms=round((time.perf_counter() - parsed) * 1000, 1),
                     **state,
                 )
-                if archive:
-                    shots = self.folder / "frames"
-                    shots.mkdir(exist_ok=True)
-                    path = shots / (str(time.time_ns()) + ".jpg")
-                    ok, encoded = cv2.imencode(
-                        ".jpg", pic, [cv2.IMWRITE_JPEG_QUALITY, 86]
-                    )
-                    if ok:
-                        path.write_bytes(encoded.tobytes())
-                        event["image"] = str(path.relative_to(self.folder))
             self.signature = signature
             status = {
                 "board": "盘面",
@@ -369,12 +360,13 @@ class Hotkeys(C.QAbstractNativeEventFilter):
 
 
 class Panel(W.QWidget):
-    scan = C.Signal(bool, str)
+    scan = C.Signal(str)
     reset_session = C.Signal()
 
     def __init__(self, folder):
         super().__init__()
         self.folder = folder
+        self.journal = RoundJournal(folder)
         self.busy = False
         self.discard_pending = False
         self.setWindowTitle("一条龙 · 拍卖估价")
@@ -395,10 +387,8 @@ class Panel(W.QWidget):
         self.role.currentIndexChanged.connect(lambda _: self.hud.set_role(self.role.currentData() or self.auto_role))
         layout.addWidget(self.role)
         self.details = W.QPlainTextEdit(readOnly=True)
-        self.record = W.QCheckBox("文字变化时保存游戏客户区截图")
         layout.addWidget(self.status)
         layout.addWidget(self.details)
-        layout.addWidget(self.record)
         buttons = W.QHBoxLayout()
         layout.addLayout(buttons)
         self.capture = W.QCheckBox("捕获")
@@ -441,6 +431,7 @@ class Panel(W.QWidget):
         self.write_page("等待拍卖画面")
 
     def new_game(self):
+        self.journal.append({"scene": "reset", "captured": time.time()})
         self.discard_pending = self.busy
         self.reset_session.emit()
         self.hud.venue.setText(self.venue.currentText())
@@ -453,7 +444,7 @@ class Panel(W.QWidget):
         self.hud.anchor()
         if self.capture.isChecked() and not self.busy:
             self.busy = True
-            self.scan.emit(self.record.isChecked(), self.venue.currentText())
+            self.scan.emit(self.venue.currentText())
 
     def hotkey(self, key):
         if key == 101:
@@ -547,8 +538,7 @@ class Panel(W.QWidget):
         if event := msg.get("event"):
             self.hud.repaint()
             event["hud_update_ms"] = round(1000 * (time.time() - event["captured"]), 1)
-            with (self.folder / "events.jsonl").open("a", encoding="utf8") as log:
-                log.write(json.dumps(event, ensure_ascii=False) + "\n")
+            self.journal.append(event)
             self.write_page(detail)
 
     def closeEvent(self, event):

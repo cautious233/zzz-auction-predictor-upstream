@@ -28,7 +28,7 @@ class AuctionWindowAction(ZApplication):
             ),
         )
         try:
-            with (data / "startup.log").open("a", encoding="utf8") as log:
+            with (data / "startup.log").open("w", encoding="utf8") as log:
                 subprocess.Popen(
                     [str(python), "-m", APP_ID + ".desktop", str(data)],
                     env=env,

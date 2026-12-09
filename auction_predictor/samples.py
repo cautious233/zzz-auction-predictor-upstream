@@ -47,6 +47,8 @@ class GameSamples:
                 db.execute("""INSERT OR REPLACE INTO game_results
                     VALUES(?,?,?,?,?,?,'pending')""",
                            (self.game, venue, lo, hi, *frame.result))
+                db.execute("""DELETE FROM game_results WHERE rowid IN (
+                    SELECT rowid FROM game_results ORDER BY rowid DESC LIMIT -1 OFFSET 50)""")
         if self.since is None:
             self.since = now
         self.reads += 1
