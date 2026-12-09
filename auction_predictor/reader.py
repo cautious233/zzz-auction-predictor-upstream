@@ -1,0 +1,261 @@
+"""Read the 16:9 game client. Coordinates are fractions of the client, not the desktop."""
+
+import re
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+
+def crop(image, x, y, right, bottom):
+    h, w = image.shape[:2]
+    return image[round(y * h) : round(bottom * h), round(x * w) : round(right * w)]
+
+
+def normalize(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).replace(
+        "品品质", "品质"
+    )
+
+
+def number(text):
+    text = normalize(text).strip().replace(".", ",")
+    if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)", text):
+        return int(text.replace(",", ""))
+
+
+def reference(line):
+    parts = re.split(r"[~～〜→至一—-]", normalize(line))
+    if len(parts) == 2:
+        lo, hi = (number(s) for s in parts)
+        if lo is not None and hi is not None and 0 < lo <= hi:
+            return lo, hi
+
+
+@dataclass
+class Frame:
+    scene: str = "idle"
+    bounds: tuple | None = None
+    colors: dict = field(default_factory=dict)
+    clues: list = field(default_factory=list)
+    raw: list = field(default_factory=list)
+    result: tuple | None = None
+    round_no: int | None = None
+    pieces: list = field(default_factory=list)
+
+
+def board_colors(pic):
+    # A median over four inset patches resists pictograms in the center of a cell.
+    hsv = cv2.cvtColor(pic, cv2.COLOR_BGR2HSV)
+    counts = Counter()
+    labels = {}
+    grid = crop(hsv, 0.138, 0.215, 0.563, 0.851)
+    h, w = grid.shape[:2]
+    for row in range(10):
+        for col in range(12):
+            samples = [
+                grid[int((row + y) * h / 10), int((col + x) * w / 12)]
+                for x, y in (
+                    (0.22, 0.24),
+                    (0.77, 0.24),
+                    (0.22, 0.76),
+                    (0.77, 0.76),
+                    (0.28, 0.50),
+                )
+            ]
+            hue, s, v = np.median(samples, axis=0)
+            grade = "empty"
+            if s < 70 and v > 78:
+                grade = "outline"
+            elif s >= 62 and v >= 42:
+                if 32 <= hue < 89:
+                    grade = "C"
+                elif 89 <= hue <= 130:
+                    grade = "B"
+                elif 130 < hue < 165:
+                    grade = "A"
+                elif 10 <= hue < 32:
+                    grade = "S"
+                elif hue >= 165 or hue < 10:
+                    grade = "Z"
+            counts[grade] += 1
+            if grade != "empty":
+                labels[row, col] = grade
+    gray = cv2.cvtColor(crop(pic, 0.138, 0.215, 0.563, 0.851), cv2.COLOR_BGR2GRAY)
+
+    def joins(r, c, nr, nc):
+        # Scan across the shared edge at three positions. Distinct objects have a rim.
+        step_y, step_x = h / 10, w / 12
+        strengths = []
+        for t in (0.23, 0.5, 0.77):
+            if nr != r:
+                y, x = round(max(nr, r) * step_y), int((c + t) * step_x)
+                band = gray[max(0, y - 4) : y + 5, x]
+            else:
+                y, x = int((r + t) * step_y), round(max(nc, c) * step_x)
+                band = gray[y, max(0, x - 4) : x + 5]
+            strengths.append(int(np.ptp(band)))
+        return sorted(strengths)[1] < 30
+
+    remaining = set(labels)
+    boxes = []
+    while remaining:
+        first = remaining.pop()
+        cells = [first]
+        for r, c in cells:
+            for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                if (
+                    (nr, nc) in remaining
+                    and labels[nr, nc] == labels[first]
+                    and joins(r, c, nr, nc)
+                ):
+                    remaining.remove((nr, nc))
+                    cells.append((nr, nc))
+        top, left = map(min, zip(*cells))
+        bottom, right = map(max, zip(*cells))
+        if (bottom - top + 1) * (right - left + 1) == len(cells):
+            boxes.append((top, left, bottom, right, labels[first]))
+    return dict(counts), sorted(boxes)
+
+
+class Reader:
+    def __init__(self):
+        from one_dragon.base.matcher.ocr.onnx_ocr_matcher import (
+            OnnxOcrMatcher,
+            OnnxOcrParam,
+            get_final_file_list,
+        )
+
+        options = OnnxOcrParam()
+        if not all(
+            Path(name).is_file() for name in get_final_file_list(options.ocr_model_name)
+        ):
+            raise RuntimeError("请在一条龙的资源页准备 PP-OCRv6 模型")
+        self.ocr = OnnxOcrMatcher(options)
+        if not self.ocr.init_model():
+            raise RuntimeError("一条龙 OCR 模型加载失败")
+        self.cache = {}
+
+    def words(self, image, region, key, *, detect=False):
+        area = crop(image, *region).copy()
+        if key == "bounds":
+            b, g, r = cv2.split(area.astype(np.int16))
+            blue = (b > r + 25) & (g > r + 8) & (b > 70)
+            blue[:, int(area.shape[1] * 0.36) :] = False
+            cols = np.where(blue.sum(axis=0) >= 2)[0]
+            if len(cols):
+                area[:, : cols[-1] + 3] = 15
+            green = (g > r + 30) & (g > b + 30) & (g > 125)
+            green[:, : int(area.shape[1] * 0.6)] = False
+            cols = np.where(green.sum(axis=0) >= 3)[0]
+            if len(cols):
+                area[:, max(0, cols[0] - 1) :] = 15
+            tinted = np.maximum.reduce([b, g, r]) - np.minimum.reduce([b, g, r]) > 32
+            area[tinted] = 15
+        if key in {"bounds", "value", "paid", "round", "heading", "resultlabel"}:
+            # Trim flat borders so CTC sees a single text line.
+            mono = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+            mask = mono < 50 if key in {"value", "paid"} else mono > 170
+            yy, xx = np.where(mask)
+            if len(xx) > 5:
+                area = area[
+                    max(0, yy.min() - 2) : yy.max() + 3,
+                    max(0, xx.min() - 3) : xx.max() + 4,
+                ]
+        stamp = cv2.resize(area, (52, 16), interpolation=cv2.INTER_AREA)
+        last = self.cache.get(key)
+        if last is not None and np.array_equal(last[0], stamp):
+            return last[1]
+        if detect:
+            # Return lines in reading order even when the OCR detector splits colored spans.
+            spans = sorted(
+                (
+                    (box.y + box.h / 2, box.x, box.h, text)
+                    for text, boxes in self.ocr.run_ocr(area, threshold=0.55).items()
+                    for box in boxes
+                ),
+                key=lambda x: x[:2],
+            )
+            rows = []
+            for y, x, h, text in spans:
+                if not rows or y - rows[-1][0] > max(5, h * 0.58):
+                    rows.append((y, []))
+                rows[-1][1].append((x, text))
+            result = [normalize("".join(t for _, t in sorted(row))) for _, row in rows]
+        else:
+            text = normalize(self.ocr.run_ocr_single_line(area, threshold=0.60))
+            result = [text] if text else []
+        self.cache[key] = stamp, result
+        return result
+
+    def read(self, image):
+        f = Frame()
+        if image is None or image.size == 0:
+            return f
+        h, w = image.shape[:2]
+        if abs(w / h - 16 / 9) > 0.05:
+            f.scene = "unsupported_aspect"
+            return f
+        image = cv2.resize(image, (1920, 1080), interpolation=cv2.INTER_AREA)
+
+        def line(key, rect):
+            text = "".join(self.words(image, rect, key))
+            f.raw.append((key, text))
+            return text
+
+        label = line("heading", (0.309, 0.12, 0.388, 0.155))
+        if "估值" not in label and "参考" not in label:
+            label = line("resultlabel", (0.235, 0.41, 0.307, 0.437))
+            if "价值" in label or "盲盒" in label:
+                f.scene = "settlement"
+                a = number(line("value", (0.228, 0.442, 0.316, 0.469)))
+                b = number(line("paid", (0.342, 0.442, 0.432, 0.469)))
+                if a is not None and a > 0 and b is not None:
+                    f.result = a, b
+            return f
+        f.scene = "board"
+        f.bounds = reference(line("bounds", (0.244, 0.153, 0.461, 0.195)))
+        round_text = line("round", (0.354, 0.035, 0.465, 0.079))
+        match = re.search(r"第(\d)回合", round_text)
+        f.round_no = int(match[1]) if match else (5 if "最终" in round_text else None)
+        # The yellow selected tab in the clue drawer is separate from purchasable cards.
+        tabs = cv2.cvtColor(crop(image, 0.524, 0.025, 0.78, 0.092), cv2.COLOR_BGR2HSV)
+        yellow = (
+            (tabs[:, :, 0] > 18)
+            & (tabs[:, :, 0] < 43)
+            & (tabs[:, :, 1] > 125)
+            & (tabs[:, :, 2] > 110)
+        )
+        if yellow.mean() > 0.13:
+            f.scene = "drawer"
+            if yellow[:, : tabs.shape[1] // 2].mean() > 0.15:
+                rows = self.words(
+                    image, (0.568, 0.137, 0.951, 0.905), "drawer", detect=True
+                )
+                f.raw.extend(("drawer", s) for s in rows)
+                for row in rows:
+                    if "线索:" in row:
+                        row = row.split("线索:", 1)[1]
+                    if re.search("显示|揭示|藏品|总价值|平均", row):
+                        f.clues.append(row.strip("。"))
+                    elif f.clues and re.search(r"价值|[\d件格级。]", row):
+                        f.clues[-1] += row.strip("。")
+            return f
+        f.colors, f.pieces = board_colors(image)
+        for idx in range(3):
+            top = 0.224 + idx * 0.205
+            icon = crop(image, 0.879, top + 0.08, 0.943, top + 0.182)
+            b, g, r = cv2.split(icon.astype(np.int16))
+            if ((g > r + 42) & (g > b + 40) & (g > 90)).mean() < 0.06:
+                continue
+            rows = self.words(
+                image, (0.702, top, 0.941, top + 0.113), f"card{idx}", detect=True
+            )
+            f.raw.extend((f"checked{idx}", s) for s in rows)
+            text = "".join(rows).split("。", 1)[0].strip()
+            if text:
+                f.clues.append(text)
+        return f
