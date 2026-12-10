@@ -2,20 +2,57 @@ import unittest
 import sqlite3
 import tempfile
 from pathlib import Path
+import math
+import numpy as np
 
 from auction_predictor.estimate import (
     clue_fields,
+    conditioned_location,
     count_evidence,
     load_model,
     price_floor,
+    predict,
     venue_estimator,
 )
-from auction_predictor.reader import Frame, reference
+from auction_predictor.reader import Frame, reference, premium_rectangles
 from auction_predictor.session import Session
 from auction_predictor.samples import GameSamples
 
 
 class RoundChecks(unittest.TestCase):
+    def test_illustration_and_neighboring_premium_frames(self):
+        hsv = np.zeros((677,812,3),dtype=np.uint8)
+        hsv[206:405,476:606]=(2,235,190)
+        hsv[250:335,498:589]=(97,190,200)
+        hsv[206:405,612:742]=(2,235,190)
+        found=premium_rectangles(hsv)
+        self.assertEqual(set(found),{(3,7,5,8,"Z"),(3,9,5,10,"Z")})
+
+    def test_ambiguous_detail_can_only_support_one_item(self):
+        s=Session(load_model())
+        boxes=[(0,0,1,1,"Z"),(3,0,4,1,"outline")]
+        board=Frame("board",(10000,9000000),{"Z":4,"outline":4},round_no=3,pieces=boxes)
+        detail=Frame("detail",detail=dict(size=[2,2],grade="Z",prices=[4000000]))
+        s.ingest(board)
+        s.ingest(detail)
+        s.ingest(detail)
+        s.ingest(board)
+        self.assertEqual(s.details,{})
+        self.assertEqual(len(s.unlocated_details),1)
+        self.assertGreaterEqual(s.quote.low,4000000)
+        board.pieces=boxes[:1]
+        s.ingest(board)
+        s.ingest(detail)
+        s.ingest(board)
+        self.assertLess(s.quote.low,8000000)
+        self.assertEqual(s.details[boxes[0]],[4000000])
+
+    def test_full_board_rates_are_arithmetic_expectations(self):
+        model=load_model()
+        loc=conditioned_location({"A":120},[],[],model,(4800000,4800000))
+        self.assertAlmostEqual(math.exp(loc+model["scatter"]**2/2)*1e6,4800000)
+        self.assertEqual(clue_fields("工业物资藏品的平均单件价值为33341.67")["对象"],"工业物资")
+
     def test_entire_box_lock_and_partial_group(self):
         s = Session(load_model())
         for subject in ("所有藏品", "本场藏品"):
@@ -146,3 +183,23 @@ class RoundChecks(unittest.TestCase):
         s.ingest(Frame("board", (5000, 25000), {"C": 12, "empty": 108}, round_no=1))
         self.assertFalse(s.clues)
         self.assertIsNone(s.last_result)
+
+    def test_catalog_alias_and_visible_subset_respect_the_group_total(self):
+        model=load_model()
+        pieces=[(0,0,2,2,"S"),(4,0,6,2,"S"),(0,4,0,5,"Z")]
+        clues=[clue_fields("服饰日用类藏品的总价值为1,450,750")]
+        inputs=((500000,10000000),{"S":18,"Z":2},clues,model)
+        unlinked=predict(*inputs,pieces=pieces,item_prices={pieces[-1]:(850000,1150000)})
+        linked=predict(*inputs,pieces=pieces,item_prices={pieces[-1]:(850000,1150000)},
+                       item_categories={pieces[-1]:"日用服饰"})
+        self.assertLess(linked.mean,unlinked.mean)
+        richer=dict(model,cell_prices=[p*2 for p in model["cell_prices"]])
+        inputs=(*inputs[:3],richer)
+        capped=predict(*inputs,pieces=pieces,board_categories={p:"日用服饰" for p in pieces})
+        baseline=predict(*inputs,pieces=pieces)
+        self.assertLess(capped.mean,baseline.mean)
+        self.assertGreaterEqual(capped.low,1450750)
+
+    def test_single_cell_mean_supports_seventeen_items(self):
+        clues=[clue_fields("所有占格恰好为1格的藏品,其平均单件价值为130,644.12")]
+        self.assertEqual(count_evidence(clues,[])["1"]["至少有"],17)

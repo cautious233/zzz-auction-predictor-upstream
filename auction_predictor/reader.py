@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from decimal import Decimal
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -89,18 +90,49 @@ class Frame:
     anchors: list = field(default_factory=list)
     detail: dict | None = None
     occupied: list = field(default_factory=list)
+    glyphs: dict = field(default_factory=dict)
+    offers: list = field(default_factory=list)
+    cards: list = field(default_factory=list)
+
+
+def glyph_signature(patch):
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    low, high = np.percentile(gray, (10,90))
+    if high-low < 20:
+        return None
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    y,x = np.where(mask)
+    if len(x) < 35 or len(x) > gray.size*.70:
+        return None
+    x0,x1,y0,y1 = x.min(),x.max()+1,y.min(),y.max()+1
+    if x0==0 or y0==0 or x1==gray.shape[1] or y1==gray.shape[0]:
+        return None
+    w,h=x1-x0,y1-y0
+    scale=24/max(h,w)
+    icon=cv2.resize(mask[y0:y1,x0:x1], (max(1,round(w*scale)),max(1,round(h*scale))),interpolation=cv2.INTER_AREA)
+    sh,sw=icon.shape
+    normalized=np.zeros((24,24),np.uint8)
+    top,left=(24-sh)//2,(24-sw)//2
+    normalized[top:top+sh,left:left+sw]=icon>127
+    return int.from_bytes(np.packbits(normalized).tobytes(),"big")
+
+
+def same_glyph(a,b):
+    return a and b and (a&b).bit_count() >= .85*(a|b).bit_count()
 
 
 def read_detail(image, line):
     footer = line("detail_average", (.62,.786,.91,.86))
-    match = re.fullmatch(r"所有藏品平均价值[:：]([\d,]+)", footer)
+    match = re.fullmatch(r"所有藏品平均价值[:：]((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)", footer)
     if not match:
         return None
-    average = number(match[1])
+    average = Decimal(match[1].replace(",", ""))
     track = image[205:771,1791:1794].min(axis=2)
     if np.mean(track > 85) < .95:
         return None
     prices = []
+    categories = []
+    glyphs = []
     shape = grade = None
     for i in range(6):
         dx,dy = 321*(i%2),195*(i//2)
@@ -123,12 +155,63 @@ def read_detail(image, line):
             return None
         grade,shape = premium,size
         prices.append(amount)
-    if prices and average and abs(sum(prices)/len(prices)-average)<=1:
-        return dict(prices=sorted(set(prices)), size=shape, grade=grade)
+        label = line(f"category{i}",((1182+dx)/1920,(180+dy)/1080,(1315+dx)/1920,(230+dy)/1080))
+        categories.append(label)
+        glyphs.append(glyph_signature(image[184+dy:226+dy,1147+dx:1187+dx]))
+    tolerance = Decimal(".5").scaleb(average.as_tuple().exponent)
+    if prices and average and abs(sum(prices)-len(prices)*average)<=len(prices)*tolerance:
+        detail = dict(prices=sorted(prices), size=shape, grade=grade)
+        if len(set(categories)) == 1 and re.fullmatch(r"[\u4e00-\u9fff]{2,8}", categories[0]):
+            detail["category"] = categories[0]
+            if all(same_glyph(glyphs[0], other) for other in glyphs):
+                detail["glyph"] = glyphs[0]
+        return detail
     return None
 
 
 BOARD_RECT = (267/1920, 237/1080, 1079/1920, 914/1080)
+
+
+def sticker_panel_open(image):
+    # The sticker panel has a black tab strip crossing tile interiors in the last row.
+    # Normal board dividers are thin and leave these two bands inside the cells.
+    top = image[850:856, 280:1065].max(axis=2)
+    icons = image[873:895, 280:1065].max(axis=2)
+    return (top < 14).mean() > .59 and (icons < 14).mean() > .24 and (icons > 90).mean() > .09
+
+
+def premium_rectangles(grid):
+    """Find uninterrupted, grid-aligned premium rims even when art covers the centers."""
+    hue,sat,val = cv2.split(grid)
+    height,width = hue.shape
+    vivid = (sat>75) & (val>90)
+    rectangles = []
+    for grade,color in (("Z",(hue<10)|(hue>=165)), ("S",(hue>=10)&(hue<32))):
+        mask = np.asarray(color & vivid,dtype=np.uint8)
+        contours,_ = cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x,y,w,h = cv2.boundingRect(contour)
+            if cv2.contourArea(contour) < .94*w*h or max(w/(width/12),h/(height/10)) < 1.8:
+                continue
+            c,r,cc,rr = round(x*12/width),round(y*10/height),round((x+w)*12/width),round((y+h)*10/height)
+            if not (0<=c<cc<=12 and 0<=r<rr<=10):
+                continue
+            errors = (x-c*width/12,y-r*height/10,x+w-cc*width/12,y+h-rr*height/10)
+            if max(map(abs,errors))>6:
+                continue
+            # A one-pixel bridge between neighboring frames must not join them.
+            roi = mask[y:y+h,x:x+w]
+            if any(roi[:,round(i*width/12)-x].mean()<.1 for i in range(c+1,cc)) or any(
+                    roi[round(i*height/10)-y,:].mean()<.1 for i in range(r+1,rr)):
+                continue
+            rectangles.append((r,c,rr-1,cc-1,grade))
+    # Art can contain a second color. Only mutually disjoint outer frames
+    # describe pieces; uncertain overlaps fall back to tile segmentation.
+    def contains(outer,inner):
+        return outer[0]<=inner[0] and outer[1]<=inner[1] and outer[2]>=inner[2] and outer[3]>=inner[3]
+    outer = [box for box in rectangles if not any(other[:4]!=box[:4] and contains(other,box) for other in rectangles)]
+    return [box for box in outer if not any(other!=box and max(box[0],other[0])<=min(box[2],other[2])
+            and max(box[1],other[1])<=min(box[3],other[3]) for other in outer)]
 
 
 def board_colors(pic, *, include_anchors=False, include_cells=False):
@@ -182,6 +265,17 @@ def board_colors(pic, *, include_anchors=False, include_cells=False):
 
     remaining = set(labels)
     boxes = []
+    for top,left,bottom,right,grade in premium_rectangles(grid):
+        cells = [(r,c) for r in range(top,bottom+1) for c in range(left,right+1)]
+        for cell in cells:
+            previous = labels.get(cell,"empty")
+            if previous != grade:
+                counts[previous] -= 1
+                counts[grade] += 1
+            labels[cell] = grade
+            remaining.discard(cell)
+        boxes.append((top,left,bottom,right,grade))
+    counts = +counts
     anchors = []
     while remaining:
         first = remaining.pop()
@@ -229,6 +323,7 @@ class Reader:
         if not self.ocr.init_model():
             raise RuntimeError("一条龙 OCR 模型加载失败")
         self.cache = {}
+        self.read_glyphs = False
 
     def words(self, image, region, key, *, detect=False):
         area = crop(image, *region).copy()
@@ -302,6 +397,12 @@ class Reader:
             if "可能为以下藏品" in line("detail_title",(.575,.035,.77,.095)):
                 f.scene = "detail"
                 f.detail = read_detail(image,line)
+                if f.detail:
+                    # The item card occupies the right panel. Use its contemporary
+                    # left board when binding a price to newly revealed artwork.
+                    _, f.pieces = board_colors(image)
+                if f.detail and f.detail.get("glyph"):
+                    self.read_glyphs = True
                 return f
 
         # The translucent catalog leaves the live board's heading visible behind it.
@@ -322,6 +423,7 @@ class Reader:
                 x = marked[0]
                 name = line("venue", (x-.036, .532, x+.037, .564))
                 f.scene = "lobby"
+                self.read_glyphs = False
                 if name in ("大众场", "新贵场", "富豪场"):
                     f.venue = name
                 f.skill = line("skill", (.896, .691, .966, .724))
@@ -339,6 +441,10 @@ class Reader:
         round_text = line("round", (0.354, 0.035, 0.465, 0.079))
         match = re.search(r"第(\d)回合", round_text)
         f.round_no = int(match[1]) if match else (5 if "最终" in round_text else None)
+        if f.round_no == 5 and self.words(image, (.477,.025,.52,.085), "final_clock") == ["0"]:
+            f.scene = "bid_closed"
+            f.raw.append(("final_clock", "0"))
+            return f
         # The yellow selected tab in the clue drawer is separate from purchasable cards.
         tabs = cv2.cvtColor(crop(image, 0.524, 0.025, 0.78, 0.092), cv2.COLOR_BGR2HSV)
         yellow = (
@@ -356,12 +462,39 @@ class Reader:
                 f.raw.extend(("drawer", s) for s in rows)
                 f.clues.extend(recorded_clues(rows))
             return f
-        f.colors, f.pieces, f.anchors, f.occupied = board_colors(image, include_cells=True)
+        if sticker_panel_open(image):
+            f.raw.append(("board_mask", "表情面板遮挡"))
+        else:
+            f.colors, f.pieces, f.anchors, f.occupied = board_colors(image, include_cells=True)
+            # A sliding catalog or filter panel can merge most of a row into
+            # one strip while leaving the auction heading visible underneath.
+            if any(xx-x+1 >= 7 for _,x,_,xx,_ in f.pieces):
+                words = self.words(image, (.60,.75,.997,.90), "catalog_footer", detect=True)
+                f.raw.extend(("catalog_footer", word) for word in words)
+                if any("藏品平均" in word or "平均价值" in word for word in words):
+                    f.scene = "catalog"
+                    f.colors, f.pieces, f.anchors, f.occupied = {}, [], [], []
+                    return f
+            for box in (f.pieces if self.read_glyphs else ()):
+                y,x,yy,xx,_ = box
+                cx = round(267+(x+xx+1)*812/24)
+                cy = round(237+(y+yy+1)*677/20)
+                signature = glyph_signature(image[cy-28:cy+28,cx-28:cx+28])
+                if signature:
+                    f.glyphs[box] = signature
+        phase = line("shop_phase",(.536,.030,.633,.08)) if f.round_no in (1,2,3,4) else ""
+        shopping = any(t in phase for t in ("线索购买","线索拍卖"))
         for idx in range(3):
             top = 0.224 + idx * 0.205
             icon = crop(image, 0.879, top + 0.08, 0.943, top + 0.182)
             b, g, r = cv2.split(icon.astype(np.int16))
             if ((g > r + 42) & (g > b + 40) & (g > 90)).mean() < 0.06:
+                if shopping:
+                    rows=self.words(image,(.702,top,.941,top+.113),f"offer{idx}",detect=True)
+                    offer="".join(rows).split("。")[0]
+                    if "藏品" in offer or "均价" in offer:
+                        f.offers.append((idx+1,offer))
+                        f.cards.append((idx+1,offer,False))
                 continue
             rows = self.words(
                 image, (0.702, top, 0.941, top + 0.113), f"card{idx}", detect=True
@@ -370,4 +503,5 @@ class Reader:
             text = checked_clue(rows)
             if text:
                 f.clues.append(text)
+                if shopping or "公共线索" in phase:f.cards.append((idx+1,text,True))
         return f

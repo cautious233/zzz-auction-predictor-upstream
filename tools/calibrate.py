@@ -21,6 +21,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from auction_predictor.estimate import features, spread_features
 
 
+def venue_grade_scale(records, cell_prices):
+    """Estimate a venue premium after accounting for its settled grade mix."""
+    residuals = []
+    for row in records:
+        cells = row["settlement_colors"]
+        value_at_base_rates = sum(cells.get(g, 0) * rate for g, rate in zip("CBASZ", cell_prices))
+        if row["actual"] > 0 and value_at_base_rates > 0:
+            residuals.append(math.log(row["actual"] / value_at_base_rates))
+    n = len(residuals)
+    return math.exp(float(np.median(residuals)) * n/(n+1)) if n else 1.0
+
+
 def calibrate(observations, *, risk=True):
     games = [g for g in observations if g.get("bounds") and g.get("colors")]
     if len(games) < 5:
@@ -77,6 +89,9 @@ def calibrate(observations, *, risk=True):
             [[g["settlement_colors"].get(k, 0) for k in "CBASZ"] for g in revealed],
             float,
         )
+        totals = cells.sum(axis=1)
+        if len(totals) > 1 and totals.std(ddof=1) > 0:
+            model["occupied_cell_prior"] = [len(totals), float(totals.mean()), float(totals.std(ddof=1))]
         cumulative = cells[:, ::-1].cumsum(axis=1)[:, ::-1]
         increments, _ = nnls(
             np.vstack([cumulative, 8 * np.eye(5)]),

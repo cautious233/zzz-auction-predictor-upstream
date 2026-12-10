@@ -6,6 +6,11 @@ from .app import AuctionWindowAction
 from .launcher import launch_from_manager as launch_from_manager
 
 
+def create_manager_button(ctx, parent):
+    from .run_button import RunButton
+    return RunButton(ctx, parent, compact=True)
+
+
 class Factory(ApplicationFactory):
     def __init__(self, ctx):
         super().__init__(const)
