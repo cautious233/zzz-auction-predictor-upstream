@@ -3,6 +3,7 @@ from one_dragon.base.operation.application.application_factory import Applicatio
 
 from . import const
 from .app import AuctionWindowAction
+from .launcher import launch_from_manager as launch_from_manager
 
 
 class Factory(ApplicationFactory):

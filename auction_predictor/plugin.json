@@ -1,9 +1,9 @@
 {
   "id": "auction_predictor",
   "name": "拍卖大亨估价助手",
-  "version": "0.2.3",
-  "versionCode": 6,
-  "summary": "读取新贵场的盘面和已获线索，显示参考估值、箱值分布、建议报价及结算记录。",
+  "version": "0.2.4",
+  "versionCode": 7,
+  "summary": "从插件设置启动，读取拍卖盘面及已获线索，显示推算占格、箱值分布与建议报价。",
   "author": {"name": "cautious233", "url": "https://github.com/cautious233"},
   "homepage": "https://github.com/cautious233/zzz-auction-predictor-upstream",
   "risk": ["ocr", "filesystem", "process"],

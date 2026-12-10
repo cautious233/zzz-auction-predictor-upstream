@@ -86,14 +86,57 @@ class Frame:
     pieces: list = field(default_factory=list)
     venue: str | None = None
     skill: str | None = None
+    anchors: list = field(default_factory=list)
+    detail: dict | None = None
+    occupied: list = field(default_factory=list)
 
 
-def board_colors(pic):
+def read_detail(image, line):
+    footer = line("detail_average", (.62,.786,.91,.86))
+    match = re.fullmatch(r"所有藏品平均价值[:：]([\d,]+)", footer)
+    if not match:
+        return None
+    average = number(match[1])
+    track = image[205:771,1791:1794].min(axis=2)
+    if np.mean(track > 85) < .95:
+        return None
+    prices = []
+    shape = grade = None
+    for i in range(6):
+        dx,dy = 321*(i%2),195*(i//2)
+        cells = image[199+dy:254+dy:11,1378+dx:1433+dx:11].min(axis=2)>150
+        raw = line(f"candidate{i}",((1295+dx)/1920,(296+dy)/1080,(1440+dx)/1920,(336+dy)/1080))
+        if not cells.any() and not raw:
+            continue
+        amount = number(raw)
+        h,w = int(cells.any(axis=1).sum()),int(cells.any(axis=0).sum())
+        if not amount or not h or not w or not cells[:h,:w].all():
+            return None
+        icon = image[244+dy:336+dy,1155+dx:1254+dx]
+        hsv = cv2.cvtColor(icon,cv2.COLOR_BGR2HSV)
+        hues = hsv[:,:,0][(hsv[:,:,1]>80)&(hsv[:,:,2]>80)]
+        if len(hues)<100:
+            return None
+        premium = "S" if np.mean((hues>=10)&(hues<32))>.65 else "Z" if np.mean((hues<10)|(hues>=165))>.65 else None
+        size = sorted((w,h))
+        if not premium or (prices and (size!=shape or premium!=grade)):
+            return None
+        grade,shape = premium,size
+        prices.append(amount)
+    if prices and average and abs(sum(prices)/len(prices)-average)<=1:
+        return dict(prices=sorted(set(prices)), size=shape, grade=grade)
+    return None
+
+
+BOARD_RECT = (267/1920, 237/1080, 1079/1920, 914/1080)
+
+
+def board_colors(pic, *, include_anchors=False, include_cells=False):
     # A median over four inset patches resists pictograms in the center of a cell.
     hsv = cv2.cvtColor(pic, cv2.COLOR_BGR2HSV)
     counts = Counter()
     labels = {}
-    grid = crop(hsv, 0.138, 0.215, 0.563, 0.851)
+    grid = crop(hsv, *BOARD_RECT)
     h, w = grid.shape[:2]
     for row in range(10):
         for col in range(12):
@@ -125,24 +168,21 @@ def board_colors(pic):
             counts[grade] += 1
             if grade != "empty":
                 labels[row, col] = grade
-    gray = cv2.cvtColor(crop(pic, 0.138, 0.215, 0.563, 0.851), cv2.COLOR_BGR2GRAY)
+    value = grid[:,:,2]
 
     def joins(r, c, nr, nc):
-        # Scan across the shared edge at three positions. Distinct objects have a rim.
-        step_y, step_x = h / 10, w / 12
-        strengths = []
-        for t in (0.23, 0.5, 0.77):
-            if nr != r:
-                y, x = round(max(nr, r) * step_y), int((c + t) * step_x)
-                band = gray[max(0, y - 4) : y + 5, x]
-            else:
-                y, x = int((r + t) * step_y), round(max(nc, c) * step_x)
-                band = gray[y, max(0, x - 4) : x + 5]
-            strengths.append(int(np.ptp(band)))
-        return sorted(strengths)[1] < 30
+        # A divider is dark along most of the edge; an illustration can vary locally.
+        if nr != r:
+            y = round(max(nr,r)*h/10)
+            band = value[y-4:y+5,round((c+.15)*w/12):round((c+.85)*w/12)]
+        else:
+            x = round(max(nc,c)*w/12)
+            band = value[round((r+.15)*h/10):round((r+.85)*h/10),x-4:x+5].T
+        return np.min(np.median(band,axis=1)) > 35
 
     remaining = set(labels)
     boxes = []
+    anchors = []
     while remaining:
         first = remaining.pop()
         cells = [first]
@@ -158,7 +198,17 @@ def board_colors(pic):
         top, left = map(min, zip(*cells))
         bottom, right = map(max, zip(*cells))
         if (bottom - top + 1) * (right - left + 1) == len(cells):
+            if len(cells) == 1:
+                y,x = round(top*h/10),round(left*w/12)
+                rim = value[y+2:y+9,x+10:x+53]
+                if sum(np.std(rim,axis=1)>23) >= 3:
+                    anchors.append((top,left,labels[first]))
+                    continue
             boxes.append((top, left, bottom, right, labels[first]))
+    if include_cells:
+        return dict(counts), sorted(boxes), sorted(anchors), sorted(r*12+c for r,c in labels)
+    if include_anchors:
+        return dict(counts), sorted(boxes), sorted(anchors)
     return dict(counts), sorted(boxes)
 
 
@@ -247,6 +297,13 @@ class Reader:
             f.raw.append((key, text))
             return text
 
+        close = image[49:83,1753:1831]
+        if np.count_nonzero((close[:,:,2]>170)&(close[:,:,1]<100)&(close[:,:,0]<65))>300:
+            if "可能为以下藏品" in line("detail_title",(.575,.035,.77,.095)):
+                f.scene = "detail"
+                f.detail = read_detail(image,line)
+                return f
+
         # The translucent catalog leaves the live board's heading visible behind it.
         panel = crop(image, .686, .04, .735, .095)
         if np.mean((panel.min(axis=2) > 60) & (np.ptp(panel, axis=2) < 35)) > .60:
@@ -299,7 +356,7 @@ class Reader:
                 f.raw.extend(("drawer", s) for s in rows)
                 f.clues.extend(recorded_clues(rows))
             return f
-        f.colors, f.pieces = board_colors(image)
+        f.colors, f.pieces, f.anchors, f.occupied = board_colors(image, include_cells=True)
         for idx in range(3):
             top = 0.224 + idx * 0.205
             icon = crop(image, 0.879, top + 0.08, 0.943, top + 0.182)

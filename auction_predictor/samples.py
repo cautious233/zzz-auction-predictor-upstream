@@ -55,6 +55,13 @@ class GameSamples:
         if self.reads >= 3 and now - self.since >= 1.5:
             self.stable = True
 
+    def confirmed_values(self, venue):
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("""SELECT value FROM game_results
+                WHERE status='confirmed' AND venue=? AND value>0
+                ORDER BY rowid DESC LIMIT 50""", (venue,)).fetchall()
+        return [row[0] for row in rows]
+
     def fractions(self, venue):
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute("""SELECT lo,hi,value FROM game_results

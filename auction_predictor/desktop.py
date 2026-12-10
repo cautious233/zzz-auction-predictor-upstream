@@ -16,7 +16,11 @@ from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
-from .estimate import load_model
+from .board_overlay import BoardOverlay
+from .cell_extent import cell_caption
+from .const import SKILLS
+from .preferences import open_preferences, VENUES
+from .estimate import venue_estimator
 from .journal import RoundJournal
 from .reader import Reader
 from .session import Session
@@ -56,7 +60,7 @@ class Worker(C.QObject):
     def __init__(self, folder):
         super().__init__()
         self.folder = folder
-        self.session = Session(None)
+        self.session = Session(venue_estimator(None))
         self.venue = None
         self.detected_venue = None
         self.detected_role = None
@@ -67,14 +71,8 @@ class Worker(C.QObject):
         self.signature = None
 
     def venue_model(self, venue):
-        if venue is None:
-            return None
-        if venue == "新贵场":
-            return load_model()
-        samples = self.history.fractions(venue)
-        if len(samples) < 5:
-            return None
-        return {"fractions": samples}
+        values = self.history.confirmed_values(venue) if venue and venue != "新贵场" else ()
+        return venue_estimator(venue, values)
 
     @C.Slot(str)
     def scan(self, venue):
@@ -95,7 +93,7 @@ class Worker(C.QObject):
                 if not self.in_lobby:
                     self.session.clear()
                     self.session.model = self.venue_model(self.venue)
-                self.detected_venue = f.venue
+                self.detected_venue = f.venue or self.detected_venue
                 self.detected_role = next((role for role, (skill, _) in SKILLS.items()
                                            if skill == f.skill), None)
                 self.in_lobby = True
@@ -118,6 +116,7 @@ class Worker(C.QObject):
                 "drawer",
                 "settlement",
                 "catalog",
+                "detail",
                 "lobby",
             ):
                 event = dict(
@@ -137,11 +136,13 @@ class Worker(C.QObject):
                 "drawer": "已有线索",
                 "settlement": "结算",
                 "catalog": "图鉴 · 暂停估价",
+                "detail": "正在核对藏品候选价格",
                 "idle": "等待拍卖画面",
                 "lobby": "选择场次",
                 "unsupported_aspect": "当前仅支持 16:9 游戏窗口",
             }[f.scene]
             self.done.emit({"status": status, "state": state, "event": event,
+                            "board_visible": f.scene == "board" and bool(f.colors and state.get("cell_extent")),
                             "venue": venue, "role": self.detected_role})
         except Exception as err:  # noqa: BLE001 - every worker request must release the UI's busy flag
             self.done.emit({"status": "捕获失败 · " + str(err)})
@@ -210,20 +211,7 @@ class Bars(W.QWidget):
         p.drawText(0, 91, f"最高柱  {lo:.1f}–{hi:.1f} 万   ·   {100 * peak / sum(self.values):.1f}%")
 
 
-SKILLS = {
-    "挽昼": ("高阶线索", "选购时只出现四星及以上线索"),
-    "蕾米埃尔·丹": ("品质全显", "第 4 回合揭示所有藏品的品质"),
-    "星见雅": ("逐级揭示", "前 3 回合依次揭示 C、B、A 级藏品的轮廓与品质"),
-    "薇薇安·班希": ("线索窃取", "第 2、3 回合选购后，各取得一条对手的个人线索"),
-    "卡芙卡": ("Z级检测", "首回合得知 Z 级藏品件数"),
-    "南宫羽": ("贵重检测", "首回合揭示珠宝饰品和收藏纪念的轮廓"),
-    "佩洛伊斯": ("免费线索", "前 4 回合合计可额外免费选购三条线索"),
-    "艾莲·乔": ("收藏揭示", "前 4 回合依次揭示收藏纪念的数量、轮廓、品质与品类、部分完整信息"),
-    "赛维里安·洛威尔": ("额外揭示", "拍得线索时额外揭示两件随机藏品"),
-    "叶瞬光": ("品类揭示", "前 3 回合各揭示一个不同品类的轮廓与品质"),
-    "菲欧妮·蕾法爱菈": ("额外线索", "首回合可加购一条线索，第 2 至 4 回合成功发起抢拍可获得两条线索"),
-    "妮可·德玛拉": ("轮廓透视", "前两回合各揭示一个品类的品质与品类，第 4 回合揭示已知品质的轮廓"),
-}
+
 
 
 class Hud(W.QWidget):
@@ -284,6 +272,10 @@ class Hud(W.QWidget):
         self.label = W.QLabel()
         self.label.setWordWrap(True)
         body.addWidget(self.label)
+        self.cell_label = W.QLabel()
+        self.cell_label.setObjectName("skill")
+        self.cell_label.setWordWrap(True)
+        body.addWidget(self.cell_label)
         self.chart = Bars()
         body.addWidget(self.chart)
         self.manual_position = False
@@ -309,7 +301,7 @@ class Hud(W.QWidget):
             self.label.setText(
                 f"期望　<b style='font-size:20px'>{price(quote['mean'])}</b><br>"
                 f"核心　<b style='font-size:18px'>{price(quote['low'])} – {price(quote['high'])}</b><br>"
-                f"2% 上限　{price(quote['upper'])}　 ·　已读 {count} 条"
+                f"{quote.get('basis') or '模型'} · 2% 上限　{price(quote['upper'])}　 ·　已读 {count} 条"
             )
         else:
             self.label.setText(f"等待估价   ·   已读 {count} 条线索")
@@ -371,12 +363,14 @@ class Panel(W.QWidget):
         self.discard_pending = False
         self.setWindowTitle("一条龙 · 拍卖估价")
         self.resize(530, 380)
+        self.board_overlay = BoardOverlay()
+        self.board_visible = False
         self.hud = Hud()
         self.hud.show()
         layout = W.QVBoxLayout(self)
         self.status = W.QLabel("正在启动")
         self.venue = W.QComboBox()
-        self.venue.addItems(["自动识别场次", "新贵场", "大众场", "富豪场"])
+        self.venue.addItems(VENUES)
         self.venue.currentTextChanged.connect(self.new_game)
         layout.addWidget(self.venue)
         self.role = W.QComboBox()
@@ -389,11 +383,16 @@ class Panel(W.QWidget):
         self.details = W.QPlainTextEdit(readOnly=True)
         layout.addWidget(self.status)
         layout.addWidget(self.details)
+        self.show_extent = W.QCheckBox("在游戏棋盘上显示推算占格")
+        self.show_extent.setChecked(True)
+        self.show_extent.toggled.connect(self.sync_overlay)
+        layout.addWidget(self.show_extent)
         buttons = W.QHBoxLayout()
         layout.addLayout(buttons)
         self.capture = W.QCheckBox("捕获")
         self.capture.setChecked(True)
         buttons.addWidget(self.capture)
+        self.capture.toggled.connect(self.sync_overlay)
         reset = W.QPushButton("开始新局")
         reset.clicked.connect(self.new_game)
         buttons.addWidget(reset)
@@ -428,19 +427,50 @@ class Panel(W.QWidget):
         layout.addWidget(helptext)
         affinity = ctypes.windll.user32.SetWindowDisplayAffinity
         affinity(wintypes.HWND(int(self.winId())), 0x11)
+        self.prefs = open_preferences(folder)
+        self.load_preferences()
+        self.capture.toggled.connect(lambda value: self.save_pref("capture", value))
+        self.show_extent.toggled.connect(lambda value: self.save_pref("extent", value))
+        self.venue.currentTextChanged.connect(lambda value: self.save_pref("venue", value))
+        self.role.currentIndexChanged.connect(lambda _: self.save_pref("role", self.role.currentData() or ""))
         self.write_page("等待拍卖画面")
+
+    def save_pref(self, key, value):
+        self.prefs.setValue(key, value)
+        self.prefs.sync()
+
+    def load_preferences(self):
+        self.prefs.sync()
+        self.capture.setChecked(self.prefs.value("capture", True, bool))
+        self.show_extent.setChecked(self.prefs.value("extent", True, bool))
+        self.hud.setVisible(self.prefs.value("hud", True, bool))
+        opacity = min(100, max(22, self.prefs.value("opacity", 95, int))) / 100
+        self.hud.setWindowOpacity(opacity)
+        self.board_overlay.setWindowOpacity(opacity)
+        self.venue.setCurrentText(self.prefs.value("venue", VENUES[0], str))
+        self.role.setCurrentIndex(max(0, self.role.findData(self.prefs.value("role", "", str))))
 
     def new_game(self):
         self.journal.append({"scene": "reset", "captured": time.time()})
+        self.board_visible = False
+        self.board_overlay.estimate = None
+        self.sync_overlay()
         self.discard_pending = self.busy
         self.reset_session.emit()
         self.hud.venue.setText(self.venue.currentText())
         self.hud.phase.setText("等待新盘面")
         self.hud.set_quote(None, 0)
+        self.hud.cell_label.clear()
         self.details.clear()
         self.write_page("等待新盘面")
 
+    def sync_overlay(self):
+        self.board_overlay.sync(self.board_visible and self.show_extent.isChecked()
+                                and self.capture.isChecked() and self.hud.isVisible())
+
     def tick(self):
+        self.load_preferences()
+        self.sync_overlay()
         self.hud.anchor()
         if self.capture.isChecked() and not self.busy:
             self.busy = True
@@ -455,9 +485,13 @@ class Panel(W.QWidget):
             self.hud.show()
         elif key == 102:
             self.hud.setVisible(not self.hud.isVisible())
+            self.save_pref("hud", self.hud.isVisible())
+            self.sync_overlay()
         else:
             alpha = self.hud.windowOpacity() + (0.08 if key == 103 else -0.08)
             self.hud.setWindowOpacity(min(1, max(0.22, alpha)))
+            self.board_overlay.setWindowOpacity(self.hud.windowOpacity())
+            self.save_pref("opacity", round(self.hud.windowOpacity()*100))
 
     def write_page(self, detail):
         path = self.folder / "本局.html"
@@ -484,6 +518,12 @@ class Panel(W.QWidget):
             self.hud.set_role(self.role.currentData() or self.auto_role)
         self.status.setText(self.hud.venue.text() + "  ·  " + msg["status"])
         st = msg.get("state")
+        self.board_visible = msg.get("board_visible", False)
+        self.board_overlay.estimate = st.get("cell_extent") if st else None
+        self.sync_overlay()
+        extent = self.board_overlay.estimate
+        self.hud.cell_label.setText(cell_caption(extent) if extent and self.board_visible else "")
+        self.hud.cell_label.setVisible(bool(extent and self.board_visible))
         phase = msg["status"]
         if st and st.get("round") and phase in ("盘面", "已有线索"):
             phase = "最终拍卖 · 终盘估价" if st["round"] == 5 else f"第 {st['round']} 回合 · {phase}"
@@ -498,15 +538,17 @@ class Panel(W.QWidget):
                 [
                     "建议 " + price(quote["bid"]) + "   期望 " + price(quote["mean"]),
                     "核心 " + price(quote["low"]) + " – " + price(quote["high"]),
-                    "模型 2% 上限 " + price(quote["upper"]),
+                    (quote.get("basis") or "模型") + " · 2% 上限 " + price(quote["upper"]),
                 ]
             )
         else:
             parts.append(
                 "等待可信参考估值"
-                if venue == "新贵场"
-                else ("等待终盘和本场次至少 5 个本机结算样本" if venue else "等待识别场次，可在控制台手动选择")
+                if venue in ("新贵场", "富豪场")
+                else ("等待可信参考估值" if venue else "等待识别场次，可在控制台手动选择")
             )
+        if st.get("cell_extent"):
+            parts.append(cell_caption(st["cell_extent"]))
         parts.append(f"已读 {len(clues)} 条线索")
         self.hud.set_quote(quote, len(clues))
         if st["bounds"]:
@@ -519,6 +561,10 @@ class Panel(W.QWidget):
                 + price(st["result"][1])
             )
         parts.extend(c["文本"] for c in clues)
+        for item in st.get("item_price_candidates", []):
+            y, x = item["box"][:2]
+            amounts = "、".join(price(v) for v in item["prices"])
+            parts.append(f"第 {y+1} 行第 {x+1} 列 · 候选价格 {amounts}")
         if quote and quote["tail"]:
             for label, (lo, hi) in quote["tail"].items():
                 parts.append(f"{label}情景 · {price(lo)} – {price(hi)}")
@@ -530,12 +576,13 @@ class Panel(W.QWidget):
                 parts.append(f"{clue} · 盘面变化候选 {positions}")
         for area, v in st["size_evidence"].items():
             parts.append(
-                f"{area} 格藏品至少 {v['至少有']} 件，已识别矩形 {v['识别到的矩形']} 个"
+                f"{area} 格藏品至少 {v['至少有']} 件，已识别矩形 {v['识别到的矩形']} 个，暗区至少另有 {v['暗区至少另有']} 件"
             )
         detail = "\n".join(parts)
         if self.details.toPlainText() != detail:
             self.details.setPlainText(detail)
         if event := msg.get("event"):
+            event["board_overlay"] = self.board_overlay.status()
             self.hud.repaint()
             event["hud_update_ms"] = round(1000 * (time.time() - event["captured"]), 1)
             self.journal.append(event)
@@ -550,6 +597,7 @@ class Panel(W.QWidget):
         self.thread.wait()
         self.worker.history.finish()
         self.worker.capper.cleanup()
+        self.board_overlay.close()
         self.hud.close()
         super().closeEvent(event)
 

@@ -8,6 +8,7 @@ from auction_predictor.estimate import (
     count_evidence,
     load_model,
     price_floor,
+    venue_estimator,
 )
 from auction_predictor.reader import Frame, reference
 from auction_predictor.session import Session
@@ -15,6 +16,60 @@ from auction_predictor.samples import GameSamples
 
 
 class RoundChecks(unittest.TestCase):
+    def test_entire_box_lock_and_partial_group(self):
+        s = Session(load_model())
+        for subject in ("所有藏品", "本场藏品"):
+            s.clear()
+            s.ingest(Frame(scene="drawer", clues=[subject+"的总价值为4,665,550"]))
+            self.assertEqual((s.quote.low,s.quote.mean,s.quote.upper),(4665550,)*3)
+        s.clear()
+        s.ingest(Frame(scene="drawer",clues=["所有藏品的总数量为3件","所有藏品的平均单件价值为100.33"]))
+        self.assertEqual(s.quote.mean,301)
+        s.clear()
+        s.ingest(Frame(scene="drawer",clues=["所有S级藏品的总价值为300"]))
+        self.assertIsNone(s.quote)
+
+    def test_rich_venue_early_and_final(self):
+        for history in ([], [4573900]):
+            s=Session(venue_estimator("富豪场", history))
+            for rd in (1,5):
+                s.ingest(Frame("board",(562900,10010550),{"A":2},round_no=rd))
+                self.assertIsNotNone(s.quote)
+                self.assertGreater(max(s.quote.bins), 2*min(s.quote.bins))
+                if history:
+                    self.assertIn("参考1局", s.quote.basis)
+
+    def test_whole_box_displayed_cell_average(self):
+        session = Session(venue_estimator("富豪场"))
+        session.ingest(Frame(scene="drawer", clues=["所有藏品占格每格的均价为73,188.17"]))
+        self.assertEqual((session.quote.low,session.quote.mean,session.quote.upper),(6806500,)*3)
+        session.clear()
+        session.ingest(Frame(scene="drawer", clues=["所有S级藏品占格每格的均价为73,188.17"]))
+        self.assertIsNone(session.quote)
+
+    def test_wide_reference_with_quantity_and_grade_clues(self):
+        model = venue_estimator("富豪场",[4573900])
+        board = Frame("board",(417200,92690000),{"A":5,"Z":2,"outline":5},round_no=3)
+        quotes = []
+        for texts in ([], ["所有Z级藏品的总占格数为6格"], ["所有A级藏品的总数量为18件"],
+                      ["所有藏品的总数量为38件"]):
+            session = Session(model)
+            board.clues = texts
+            session.ingest(board)
+            quotes.append(session.quote.mean)
+        self.assertEqual(len(set(quotes)), 4)
+        self.assertLess(max(quotes),10000000)
+
+    def test_uniquely_identified_premium(self):
+        s=Session(load_model())
+        board=Frame("board",(10000,6000000),{"Z":2},round_no=5,pieces=[(0,0,0,1,"Z")])
+        s.ingest(board)
+        before=s.quote
+        s.ingest(Frame(scene="detail",detail=dict(size=[1,2],grade="Z",prices=[2800000])))
+        s.ingest(board)
+        self.assertGreater(s.quote.mean,before.mean)
+        self.assertGreaterEqual(s.quote.low,2800000)
+
     def test_settlement_animation_produces_one_sample(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "samples.db"

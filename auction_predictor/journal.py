@@ -47,7 +47,7 @@ class RoundJournal:
             match, self.match = self.match, None
             self.last_round, self.scene = None, scene
             return match
-        if scene not in ("board", "drawer", "catalog", "settlement"):
+        if scene not in ("board", "drawer", "detail", "catalog", "settlement"):
             return None
         if self.scene == "settlement" and scene != "settlement" and rd == 5:
             return None  # The final screen may flash again after settlement.
