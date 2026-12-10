@@ -1,0 +1,43 @@
+name: Publish reviewed OneDragon v0.2.5
+on:
+  push:
+    branches: [publish/onedragon-v0.2.5]
+permissions:
+  contents: write
+concurrency: release-auction-predictor-v0.2.5
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 30da35d733093d7a64aa2c70e56b971395a5259f
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: OneDragon-Anyone/plugin-tools
+          ref: v1
+          path: .plugin-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check repository
+        run: python .plugin-tools/scripts/validate_plugin.py --repo . --strict --expect-tag v0.2.5
+      - name: Package
+        run: python .plugin-tools/scripts/build_zip.py --repo . --out "$RUNNER_TEMP/dist"
+      - name: Check asset
+        run: python .plugin-tools/scripts/validate_plugin.py --zip "$RUNNER_TEMP/dist/auction_predictor.zip" --expect-tag v0.2.5 --expect-id auction_predictor
+      - name: Publish the verified source and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.5 "$RUNNER_TEMP/dist/auction_predictor.zip" --repo "$GITHUB_REPOSITORY" --target 30da35d733093d7a64aa2c70e56b971395a5259f --title "拍卖大亨估价助手 v0.2.5" --notes-file - <<'NOTES'
+          本局详情现在会列出由每件或每格均价反推的件数、占格和小计。结合已见矩形、其他分组与已知单价筛选候选，唯一的整箱价值可直接锁定。多解且有效库存样本不足时会说明原因，保留上次可用报价。
+          
+          本版包含按已有线索推荐购买、角色技能线索识别、棋盘占格提示，以及一条龙内的自动匹配设置和可调整快捷键。
+          
+          61 场额外历史回放中，38 场有均价线索。在两版都能更新报价的 30 场里，默认模型建议报价的平均绝对误差从 92.38 万降至 86.33 万，核心区间均命中 13 场。另有 8 场新版终盘未能生成新报价。
+          
+          在一条龙插件管理中更新，或下载 auction_predictor.zip 手动导入。公开版仅保留最近 50 场文字日志，实战截图不写入日志。
+          NOTES
