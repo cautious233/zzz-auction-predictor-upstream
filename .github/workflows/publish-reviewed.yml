@@ -1,0 +1,41 @@
+name: Publish reviewed OneDragon v0.2.4
+on:
+  push:
+    branches: [publish/onedragon-v0.2.4]
+permissions:
+  contents: write
+concurrency: release-auction-predictor-v0.2.4
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: b306d321bb10f874b70da5cd4fb9ff3f6ff5e4b8
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: OneDragon-Anyone/plugin-tools
+          ref: v1
+          path: .plugin-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Check repository
+        run: python .plugin-tools/scripts/validate_plugin.py --repo . --strict --expect-tag v0.2.4
+      - name: Package
+        run: python .plugin-tools/scripts/build_zip.py --repo . --out "$RUNNER_TEMP/dist"
+      - name: Check asset
+        run: python .plugin-tools/scripts/validate_plugin.py --zip "$RUNNER_TEMP/dist/auction_predictor.zip" --expect-tag v0.2.4 --expect-id auction_predictor
+      - name: Publish the verified source and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.4 "$RUNNER_TEMP/dist/auction_predictor.zip" --repo "$GITHUB_REPOSITORY" --target b306d321bb10f874b70da5cd4fb9ff3f6ff5e4b8 --title "拍卖大亨估价助手 v0.2.4" --notes-file - <<'NOTES'
+          在一条龙「插件 → 插件管理 → 拍卖大亨估价助手 → 设置」中点击「启动估价助手」。运行中再次点击会唤起已有控制台。详情页的直接启动按钮需要宿主支持；标准安装请使用设置入口。
+          
+          棋盘显示推算占格边界、格数置信度及依据。富豪场和大众场从第一局起使用盘面和线索估价；全仓每格均价可以反推候选占格及总价。
+          
+          公开版仅在内存中识别画面，保留最近 50 局文字记录。附带的 ZIP 可直接在一条龙插件管理中导入。
+          NOTES
